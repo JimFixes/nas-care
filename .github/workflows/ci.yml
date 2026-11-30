@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: FPK 文件一致性（根目录与 fnos/app/server/ 的 SHA 必须一致）
-        run: ./scripts/build-fpk.sh --check-only
+        run: bash scripts/build-fpk.sh --check-only
 
   docker:
     runs-on: ubuntu-latest
