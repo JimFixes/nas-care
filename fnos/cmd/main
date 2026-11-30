@@ -20,6 +20,7 @@ NASDASH_SOCK="${APP_DIR}/app.sock"   # 飞牛统一网关入口（/app/nasdash/�
 NASDASH_AUTH=""              # 空 = 首次启动自动生成随机密码（打在日志里）；要指定就写 user:pass
 NASDASH_INTERVAL="5"
 NASDASH_DEBUG="0"            # 1 = 把 HTTP 请求写进 var/data/requests.log（排查网关/反代用）
+# shellcheck source=/dev/null
 [ -f "$ENVFILE" ] && . "$ENVFILE"
 
 PY=""

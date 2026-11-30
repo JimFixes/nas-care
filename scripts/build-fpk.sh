@@ -53,6 +53,9 @@ SUM="$(md5sum "$STAGE/app.tgz" | cut -d' ' -f1)"
     | sed 's/$/\r/' > "$STAGE/manifest"
 # 外层顺序固定（与上游一致）：app.tgz → cmd → config → 图标 → manifest（最后）
 cp -r "$ROOT/fnos/cmd" "$ROOT/fnos/config" "$STAGE/"
+# 保证 cmd 脚本在包里可执行：经 GitHub API 推送的文件全是 100644（丢了执行位），
+# 飞牛安装器要直接执行它们，打包时统一补上（与本地仓库的 755 一致）。
+chmod 755 "$STAGE/cmd/"*
 cp "$ROOT/fnos/ICON.PNG" "$ROOT/fnos/ICON_256.PNG" "$STAGE/"
 OUT="$DIST/nas-care-$VERSION.fpk"
 (cd "$STAGE" && tar $TAR_OPTS -czf "$OUT" app.tgz cmd config ICON.PNG ICON_256.PNG manifest)
