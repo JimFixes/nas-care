@@ -1,0 +1,48 @@
+# NAS Care CI：每次 push / PR 都跑。
+# 覆盖 P0 的关键回归点：Python 编译、API 冒烟、i18n 完整性、
+# Shell 脚本检查、FPK 文件一致性、Docker 构建。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 编译全部 Python 文件
+        run: python3 -m py_compile nasdash.py backup.py alerts.py adapters/*.py
+      - name: i18n 完整性（zh/en 键一致，且页面用到的键都有）
+        run: python3 scripts/ci-i18n-check.py
+      - name: API 冒烟测试
+        run: python3 scripts/ci-smoke-test.py
+
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning scripts/*.sh fnos/cmd/main
+
+  fpk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: FPK 文件一致性（根目录与 fnos/app/server/ 的 SHA 必须一致）
+        run: ./scripts/build-fpk.sh --check-only
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建镜像
+        run: docker build -t nas-care:test .
