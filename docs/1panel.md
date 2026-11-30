@@ -1,4 +1,4 @@
-# 在 1Panel 里挂 NAS Dash
+# 在 1Panel 里挂 NAS Care
 
 1Panel 的「网站」列表是**读数据库**（`agent.db` 的 `websites` / `website_domains` 表）渲染的，不扫 `conf.d` 目录。手写一个 conf 文件 nginx 能生效，但面板里看不到，续证书、看日志、改配置都得登机器。所以正确做法是按面板自己的结构落文件。
 

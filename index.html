@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>NAS 状态</title>
+<title>NAS Care</title>
 <script>
 (function(){try{
   var r=document.documentElement;
@@ -237,7 +237,27 @@ html[data-theme="paper"] .tip{box-shadow:0 8px 24px rgba(0,0,0,.12)}
 .w.danger i{background:var(--bad)} .w.info i{background:var(--acc)}
 .w b{font-size:12.5px;font-weight:600;display:block;margin-bottom:2px}
 .w p{font-size:11.5px;color:var(--mut);line-height:1.5}
+.w-detail{font-size:11.5px;color:var(--mut);line-height:1.6;margin-top:6px;padding-top:6px;border-top:1px dashed var(--line)}
 .empty{color:var(--dim);font-size:12.5px;padding:14px 4px;text-align:center}
+
+/* ---------- 备份健康 ---------- */
+.bk-list{display:flex;flex-direction:column;gap:9px;max-height:var(--scr);overflow:auto}
+.bk-list::-webkit-scrollbar{width:5px}
+.bk-list::-webkit-scrollbar-thumb{background:var(--scroll);border-radius:9px}
+.bk-row{display:flex;gap:10px;align-items:flex-start;padding:10px 11px;border-radius:10px;background:var(--sunk);border:1px solid var(--line)}
+.bk-row i{flex:0 0 3px;align-self:stretch;border-radius:99px;background:var(--ok)}
+.bk-row.st-expired i{background:var(--warn)} .bk-row.st-failed i{background:var(--bad)} .bk-row.st-unknown i{background:var(--dim)}
+.bk-row .bk-main{flex:1;min-width:0}
+.bk-row b{font-size:12.5px;font-weight:600}
+.bk-row .bk-meta{font-size:11.5px;color:var(--mut);line-height:1.55;margin-top:2px;word-break:break-all}
+.bk-row .bk-meta .over{color:var(--bad);font-weight:600}
+.bk-form{display:flex;flex-wrap:wrap;gap:8px;margin-top:11px}
+.bk-form input{background:var(--sunk);border:1px solid var(--line);border-radius:9px;color:var(--tx);
+  font-size:12.5px;padding:8px 10px;min-width:0}
+.bk-form input::placeholder{color:var(--dim)}
+#bk-name{flex:2 1 130px} #bk-target{flex:3 1 190px}
+#bk-interval,#bk-drill{flex:0 1 74px}
+.bk-hint{font-size:11px;color:var(--dim);line-height:1.55;margin-top:9px}
 
 /* ---------- vols ---------- */
 .vol{padding:14px 15px}
@@ -415,30 +435,36 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
       </svg>
     </div>
     <div>
-      <h1>NAS 状态<small id="h-name" style="display:none">连接中…</small></h1>
+      <h1><span data-i18n="app.title">NAS Care</span><small id="h-name" style="display:none">连接中…</small></h1>
       <div class="hstat"><span id="h-kernel" class="mono">—</span></div>
     </div>
   </div>
   <div class="hstat">
-    <span class="pill"><i class="dot busy" id="h-dot"></i><span id="h-state">正在采集</span></span>
+    <span class="pill"><i class="dot busy" id="h-dot"></i><span id="h-state" data-i18n="state.collecting">正在采集</span></span>
     <span id="h-uptime">—</span>
     <span id="h-time" class="mono">—</span>
-    <label class="ivl"><span>布局</span>
+    <label class="ivl"><span data-i18n="header.language">语言</span>
+      <select id="lang" title="语言 / Language">
+        <option value="zh">中文</option>
+        <option value="en">English</option>
+      </select>
+    </label>
+    <label class="ivl"><span data-i18n="header.layout">布局</span>
       <select id="dens" title="页面密度">
-        <option value="compact">紧凑一屏</option>
-        <option value="normal">标准</option>
-        <option value="wide">宽松</option>
+        <option value="compact" data-i18n="density.compact">紧凑一屏</option>
+        <option value="normal" data-i18n="density.normal">标准</option>
+        <option value="wide" data-i18n="density.wide">宽松</option>
       </select>
     </label>
-    <label class="ivl"><span>配色</span>
+    <label class="ivl"><span data-i18n="header.theme">配色</span>
       <select id="thm" title="配色方案">
-        <option value="night">暗色</option>
-        <option value="mono">黑白</option>
-        <option value="paper">纸白</option>
-        <option value="glass">苹果玻璃</option>
+        <option value="night" data-i18n="theme.night">暗色</option>
+        <option value="mono" data-i18n="theme.mono">黑白</option>
+        <option value="paper" data-i18n="theme.paper">纸白</option>
+        <option value="glass" data-i18n="theme.glass">苹果玻璃</option>
       </select>
     </label>
-    <label class="ivl"><span>刷新</span>
+    <label class="ivl"><span data-i18n="header.refresh">刷新</span>
       <select id="ivl" title="页面刷新间隔">
         <option value="1">1 秒</option>
         <option value="2">2 秒</option>
@@ -449,9 +475,9 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
         <option value="60">60 秒</option>
       </select>
     </label>
-    <button class="ref" id="layBtn" title="自定义模块顺序与显示">布局</button>
-    <button class="ref" id="layReset" style="display:none" title="恢复默认布局">恢复默认</button>
-    <button class="ref" id="btn">立即刷新</button>
+    <button class="ref" id="layBtn" title="自定义模块顺序与显示" data-i18n="btn.layout">布局</button>
+    <button class="ref" id="layReset" style="display:none" title="恢复默认布局" data-i18n="btn.reset_layout">恢复默认</button>
+    <button class="ref" id="btn" data-i18n="btn.refresh">立即刷新</button>
   </div>
 </header>
 
@@ -462,7 +488,7 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
   <section class="grid kpis">
     <div class="card kpi">
       <div class="body">
-        <div class="lbl">CPU</div>
+        <div class="lbl" data-i18n="kpi.cpu">CPU</div>
         <div class="val" id="k-cpu">—</div>
         <div class="sub" id="k-cpu-sub">—</div>
       </div>
@@ -479,7 +505,7 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
 
     <div class="card kpi">
       <div class="body">
-        <div class="lbl">内存</div>
+        <div class="lbl" data-i18n="kpi.mem">内存</div>
         <div class="val" id="k-mem">—</div>
         <div class="bar"><i id="k-mem-bar" style="width:0;background:linear-gradient(90deg,var(--acc),var(--teal))"></i></div>
         <div class="split">
@@ -496,7 +522,7 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
 
     <div class="card kpi">
       <div class="body">
-        <div class="lbl">网络</div>
+        <div class="lbl" data-i18n="kpi.net">网络</div>
         <div class="net">
           <div><div class="n up"><span class="arrow">↓</span><span id="k-rx">—</span><small>/s</small></div>
             <div class="sub" id="k-rx-t">—</div></div>
@@ -509,7 +535,7 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
 
     <div class="card kpi">
       <div class="body">
-        <div class="lbl">存储总量</div>
+        <div class="lbl" data-i18n="kpi.storage">存储总量</div>
         <div class="val" id="k-st">—</div>
         <div class="bar"><i id="k-st-bar" style="width:0;background:linear-gradient(90deg,var(--pur),var(--acc))"></i></div>
         <div class="sub" id="k-st-sub" style="margin-top:8px">—</div>
@@ -522,7 +548,7 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
   <div class="mod" data-mod="trend">
   <section class="card">
     <div class="hd">
-      <h2>负载趋势</h2>
+      <h2 data-i18n="mod.trend">负载趋势</h2>
       <div class="legend">
         <span><i style="background:var(--teal)"></i>CPU</span>
         <span><i style="background:var(--acc)"></i>内存</span>
@@ -542,14 +568,14 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
   <!-- disks -->
   <div class="mod" data-mod="disks">
   <section class="card">
-    <div class="hd"><h2>硬盘与 SMART</h2><span class="tag" id="s-ts">—</span></div>
+    <div class="hd"><h2 data-i18n="mod.disks">硬盘与 SMART</h2><span class="tag" id="s-ts">—</span></div>
     <div style="overflow:auto">
       <table>
         <thead><tr>
-          <th>设备 / 型号</th><th>容量</th><th>温度</th><th>通电</th>
-          <th>重分配</th><th>待映射</th><th>健康</th><th>判断</th>
+          <th data-i18n="disk.col_device">设备 / 型号</th><th data-i18n="disk.col_capacity">容量</th><th data-i18n="disk.col_temp">温度</th><th data-i18n="disk.col_hours">通电</th>
+          <th data-i18n="disk.col_realloc">重分配</th><th data-i18n="disk.col_pending">待映射</th><th data-i18n="disk.col_health">健康</th><th data-i18n="disk.col_verdict">判断</th>
         </tr></thead>
-        <tbody id="tb"><tr><td colspan="8" class="empty">读取 SMART…</td></tr></tbody>
+        <tbody id="tb"><tr><td colspan="8" class="empty" data-i18n="disks.reading">读取 SMART…</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -558,7 +584,7 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
   <!-- docker -->
   <div class="mod" data-mod="docker">
   <section class="card">
-    <div class="hd"><h2>容器</h2><span class="tag" id="d-cnt">—</span></div>
+    <div class="hd"><h2 data-i18n="mod.docker">容器</h2><span class="tag" id="d-cnt">—</span></div>
     <div class="cts" id="cts"><div class="empty">—</div></div>
     <div id="ctd" style="display:none"></div>
   </section>
@@ -567,7 +593,7 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
   <!-- raid / temps -->
   <div class="mod" data-mod="raid">
   <section class="card">
-    <div class="hd"><h2>阵列 / 传感器</h2><span class="tag" id="r-ts">—</span></div>
+    <div class="hd"><h2 data-i18n="mod.raid">阵列 / 传感器</h2><span class="tag" id="r-ts">—</span></div>
     <div class="raid2">
       <div class="raid" id="raid"></div>
       <div class="raid" id="temps"></div>
@@ -578,8 +604,26 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
   <!-- 告警 -->
   <div class="mod" data-mod="warns">
   <section class="card">
-    <div class="hd"><h2>告警</h2><span class="tag" id="w-cnt">—</span></div>
-    <div class="warns" id="warns"><div class="empty">检查中…</div></div>
+    <div class="hd"><h2 data-i18n="mod.warns">告警</h2><span class="tag" id="w-cnt">—</span></div>
+    <div class="warns" id="warns"><div class="empty" data-i18n="warns.checking">检查中…</div></div>
+  </section>
+  </div>
+
+  <!-- 备份健康 -->
+  <div class="mod" data-mod="backup">
+  <section class="card">
+    <div class="hd"><h2 data-i18n="mod.backup">备份健康</h2><span class="tag" id="b-cnt">—</span></div>
+    <div class="bk-list" id="bk-list"><div class="empty" data-i18n="backup.loading">加载中…</div></div>
+    <form class="bk-form" id="bk-form">
+      <input id="bk-name" type="text" maxlength="64" required
+        data-i18n-ph="backup.ph_name" placeholder="任务名，如 照片备份">
+      <input id="bk-target" type="text" required
+        data-i18n-ph="backup.ph_target" placeholder="目标路径，如 /vol1/1000/backup">
+      <input id="bk-interval" type="number" min="1" max="8760" value="24" title="预期周期（小时）">
+      <input id="bk-drill" type="number" min="1" max="3650" value="90" title="演练周期（天）">
+      <button type="submit" class="ref" data-i18n="backup.register">登记任务</button>
+    </form>
+    <div class="bk-hint" data-i18n="backup.hint">备份脚本跑完后调用 /api/backup/report 上报心跳；超过预期周期未上报会标红。恢复演练后点“演练打卡”，状态会变成“恢复验证通过”。</div>
   </section>
   </div>
 </main>
@@ -593,6 +637,38 @@ html[data-density="wide"] footer{margin-top:30px;font-size:12px}
 <script>
 const $ = s => document.querySelector(s);
 const S = {snap:null, hist:[], meta:null, ctOpen:null};
+
+/* ---------- i18n：静态标签走 data-i18n，动态字符串走 t() ---------- */
+const LANG_KEY='nas-care.lang';
+let LANG='zh';
+try{ LANG=localStorage.getItem(LANG_KEY)||((navigator.language||'zh').toLowerCase().startsWith('en')?'en':'zh'); }catch(e){}
+let I18N={};
+function t(key, fb){ return (I18N && I18N[key]) || fb || key; }
+function applyI18n(){
+  document.querySelectorAll('[data-i18n]').forEach(el=>{
+    const k=el.dataset.i18n;
+    if(el.dataset.i18nFb==null) el.dataset.i18nFb=el.textContent;
+    el.textContent = I18N[k] || el.dataset.i18nFb;
+  });
+  document.querySelectorAll('[data-i18n-ph]').forEach(el=>{
+    const k=el.dataset.i18nPh;
+    if(el.dataset.i18nPhFb==null) el.dataset.i18nPhFb=el.placeholder;
+    el.placeholder = I18N[k] || el.dataset.i18nPhFb;
+  });
+  const sel=$('#lang'); if(sel) sel.value=LANG;
+}
+async function loadI18n(lang){
+  LANG=lang;
+  try{ localStorage.setItem(LANG_KEY, lang); }catch(e){}
+  try{
+    const r=await fetch(BASE+'/api/i18n?lang='+encodeURIComponent(lang),{cache:'no-store'});
+    const j=await r.json();
+    I18N=j.strings||{};
+  }catch(e){ I18N={}; }
+  applyI18n();
+  if(S.snap) render();
+  renderBackup();
+}
 
 /* 主题色读取：Canvas 与内联颜色统一走 CSS 变量 */
 const cssv=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -635,7 +711,7 @@ function level(p){ return p>=90?'bad':p>=80?'warn':'ok'; }
 /* ---------- 主渲染 ---------- */
 function render(){
   const sp=S.snap, m=S.meta||{};
-  if(!sp){ setState('err','无数据'); return; }
+  if(!sp){ setState('err',t('state.no_data','无数据')); return; }
 
   $('#h-name').textContent = sp.host.name || 'NAS';
   $('#h-kernel').textContent = '内核 ' + (sp.host.kernel||'—') + ' · ' + sp.host.cores + ' 核';
@@ -687,10 +763,10 @@ function render(){
 
   // 告警
   const ws=sp.warnings||[];
-  $('#w-cnt').textContent = ws.length ? ws.length+' 项' : '全部正常';
+  $('#w-cnt').textContent = ws.length ? ws.length+' '+t('warns.count','项') : t('warns.all_ok','全部正常');
   $('#warns').innerHTML = ws.length ? ws.map(w=>`
-    <div class="w ${w.level}"><i></i><div><b>${esc(w.title)}</b><p>${esc(w.text)}</p></div></div>
-  `).join('') : '<div class="empty">没有发现需要处理的问题</div>';
+    <div class="w ${w.level}"><i></i><div><b>${esc(w.title)}</b><p>${esc(w.text)}</p>${w.detail?`<div class="w-detail">${esc(w.detail)}</div>`:''}</div></div>
+  `).join('') : '<div class="empty">'+t('warns.empty','没有发现需要处理的问题')+'</div>';
 
   // 卷
   $('#vols').innerHTML = (sp.vols||[]).map(v=>{
@@ -699,9 +775,9 @@ function render(){
     return `<div class="card vol">
       <div class="top"><span class="nm">${esc(v.label)}</span>
         <span class="pc ${lv==='bad'?'':''}" style="color:${lv==='bad'?cssv('--bad'):lv==='warn'?cssv('--warn'):'var(--tx)'}">${pct(v.pct)}</span></div>
-      <div class="mp mono">${esc(v.mount)}${v.kind==='external'?' · 外接':''}</div>
+      <div class="mp mono">${esc(v.mount)}${v.kind==='external'?' · '+t('vols.external','外接'):''}</div>
       <div class="bar" style="margin-top:0"><i style="width:${Math.min(100,v.pct)}%;background:${col}"></i></div>
-      <div class="amt"><span>${bytes(v.used)} 已用</span><span>${bytes(v.avail)} 可用</span></div>
+      <div class="amt"><span>${bytes(v.used)} ${t('vols.used','已用')}</span><span>${bytes(v.avail)} ${t('vols.avail','可用')}</span></div>
     </div>`;
   }).join('');
 
@@ -711,7 +787,7 @@ function render(){
     $('#tb').innerHTML = sm.map(d=>{
       const risk=d.risk||0;
       const bcls = risk>=3?'b-bad':risk===2?'b-warn':'b-ok';
-      const btxt = risk>=3?'风险':risk===2?'注意':'良好';
+      const btxt = risk>=3?t('disk.risk','风险'):risk===2?t('disk.attention','注意'):t('disk.good','良好');
       const hp = d.nvme ? (d.used_pct!=null? '损耗 '+d.used_pct+'%' : (d.spare!=null? '余量 '+d.spare+'%':'—'))
                         : (d.health||'—');
       return `<tr>
@@ -730,20 +806,20 @@ function render(){
 
   // 容器
   const dk=sp.docker||{list:[]};
-  $('#d-cnt').textContent = `${dk.up} / ${dk.total} 运行中 · 点击看明细`;
+  $('#d-cnt').textContent = `${dk.up} / ${dk.total} `+t('docker.running','运行中 · 点击看明细');
   $('#cts').innerHTML = (dk.list||[]).map(c=>{
     const tip=[c.image, c.cpu!=null?`CPU ${c.cpu}%`:'', c.mem?`内存 ${(c.mem/1048576).toFixed(0)} MB`:''].filter(Boolean).join(' · ');
     const m = c.mem!=null ? `<small>${(c.mem/1048576).toFixed(0)}M</small>` : '';
     return `<div class="ct ${c.up?'':'off'}${S.ctOpen===c.name?' sel':''}" data-name="${esc(c.name)}" title="${esc(tip)}">
       <i class="sdot"></i><span>${esc(c.name)}</span>${m}</div>`;
-  }).join('') || '<div class="empty">没有容器</div>';
+  }).join('') || '<div class="empty">'+t('docker.empty','没有容器')+'</div>';
   renderCtDetail(dk);
 
   // 阵列
   $('#raid').innerHTML = (sp.raid||[]).map(r=>`
     <div class="r"><b>${esc(r.dev)}</b> ${esc(r.level)} ${r.total?`${r.ok}/${r.total}`:''}
-      <span style="color:${r.degraded?cssv('--bad'):cssv('--ok')}">${r.degraded?'降级':'正常'}</span></div>`).join('')
-    || '<div class="r">未检测到软 RAID</div>';
+      <span style="color:${r.degraded?cssv('--bad'):cssv('--ok')}">${r.degraded?t('raid.degraded','降级'):t('raid.ok','正常')}</span></div>`).join('')
+    || '<div class="r">'+t('raid.none','未检测到软 RAID')+'</div>';
 
   const t=sp.temps||{};
   const ts=[];
@@ -753,7 +829,7 @@ function render(){
   if(t.pch!=null) ts.push(['芯片组',t.pch]);
   if(t.gpu!=null) ts.push(['核显',t.gpu]);
   $('#temps').innerHTML = ts.map(([k,v])=>`<div class="r"><b>${k}</b> <span style="color:${v>=75?cssv('--warn'):'var(--tx)'}">${Math.round(v)}°C</span></div>`).join('')
-    || '<div class="r">无温度传感器</div>';
+    || '<div class="r">'+t('temps.none','无温度传感器')+'</div>';
 
   $('#h-time').textContent = new Date().toLocaleTimeString('zh-CN');
   $('#f-left').textContent = `采样 ${sp.poll_ms? (sp.poll_ms/1000).toFixed(2)+' 秒':'—'} · 服务端 ${m.interval||30} 秒 · 页面 ${IVL} 秒`;
@@ -838,7 +914,7 @@ function drawSeries(canvas, series, opts, hover){
   const pts=series[0]?.pts||[];
   if(pts.length<2){
     g.fillStyle=cssv('--dim'); g.font='12px ui-sans-serif'; g.textAlign='center';
-    g.fillText('正在积累数据…', w/2, h/2);
+    g.fillText(t('chart.waiting','正在积累数据…'), w/2, h/2);
     chartTip(canvas).style.display='none';
     return;
   }
@@ -979,7 +1055,8 @@ async function tick(){
       S.snap=j.snapshot; S.meta=j.meta;
       render();
     }
-  }catch(e){ setState('err','服务未响应'); }
+    tickBackup();
+  }catch(e){ setState('err',t('state.no_response','服务未响应')); }
 }
 async function tickHist(){
   try{
@@ -989,15 +1066,88 @@ async function tickHist(){
   }catch(e){}
 }
 
+/* ---------- 备份健康 ---------- */
+S.csrf=null; S.backup=[]; S.backupTs=0;
+async function fetchCsrf(){
+  try{ S.csrf=(await (await fetch(BASE+'/api/csrf',{cache:'no-store'})).json()).csrf; }catch(e){}
+}
+function bkStateLabel(st){
+  return {ok:t('backup.state_ok','已报告成功'),expired:t('backup.state_expired','已过期'),
+    failed:t('backup.state_failed','报告失败'),unknown:t('backup.state_unknown','尚未上报'),
+    verified:t('backup.state_verified','恢复验证通过')}[st]||st;
+}
+function fmtTime(ts){
+  if(!ts) return t('backup.never','从未');
+  return new Date(ts*1000).toLocaleString(LANG==='en'?'en-US':'zh-CN');
+}
+function renderBackup(){
+  const list=$('#bk-list'); if(!list) return;
+  const tasks=S.backup||[];
+  const bad=tasks.filter(x=>x.state==='expired'||x.state==='failed').length;
+  $('#b-cnt').textContent = tasks.length
+    ? (bad? bad+' '+t('backup.bad','项异常') : t('backup.all_ok','全部正常'))
+    : t('backup.none','未登记');
+  if(!tasks.length){
+    list.innerHTML='<div class="empty">'+t('backup.empty','还没有登记备份任务，下方登记一个开始监控。')+'</div>';
+    return;
+  }
+  list.innerHTML=tasks.map(x=>{
+    const overdue=x.overdue_seconds>0;
+    const meta=[t('backup.target','目标')+'：'+x.target,
+      t('backup.last_success','上次成功')+'：'+fmtTime(x.last_report),
+      x.file_ok===false? t('backup.file_stale','目标目录近期无新文件') : '',
+      x.drill_due? t('backup.drill_due','该做恢复演练了') : '',
+      overdue? '<span class="over">'+t('backup.overdue','已超时')+' '+dur(Math.max(0,x.overdue_seconds))+'</span>' : ''
+    ].filter(Boolean).join('<br>');
+    return `<div class="bk-row st-${x.state}"><i></i><div class="bk-main">
+      <b>${esc(x.name)}</b> <span class="badge ${x.state==='expired'||x.state==='failed'?'b-bad':x.state==='unknown'?'b-warn':'b-ok'}">${esc(bkStateLabel(x.state))}</span>
+      <div class="bk-meta">${meta}</div></div>
+      <button class="ref" data-bk-drill="${esc(x.name)}">${t('backup.drill','演练打卡')}</button></div>`;
+  }).join('');
+}
+async function tickBackup(force){
+  if(!force && Date.now()-S.backupTs<30000) return;   /* 备份状态 30 秒一刷就够 */
+  S.backupTs=Date.now();
+  try{
+    const r=await fetch(BASE+'/api/backup',{cache:'no-store'});
+    S.backup=(await r.json()).tasks||[];
+    renderBackup();
+  }catch(e){}
+}
+async function bkPost(path, body){
+  if(!S.csrf) await fetchCsrf();
+  const r=await fetch(BASE+path,{method:'POST',
+    headers:{'Content-Type':'application/json','X-NasCare-CSRF':S.csrf||''},
+    body:JSON.stringify(body)});
+  if(r.status===403){ await fetchCsrf(); return null; }
+  return r.json();
+}
+$('#bk-form').addEventListener('submit', async e=>{
+  e.preventDefault();
+  const name=$('#bk-name').value.trim(), target=$('#bk-target').value.trim();
+  const iv=parseInt($('#bk-interval').value,10)||24, dr=parseInt($('#bk-drill').value,10)||90;
+  if(!name||!target) return;
+  const j=await bkPost('/api/backup/tasks',{name,target,interval_hours:iv,drill_interval_days:dr});
+  if(j&&j.ok){ $('#bk-name').value=''; $('#bk-target').value=''; tickBackup(true); }
+  else alert(t('backup.register_failed','登记失败：')+(j? (j.error||'') : t('backup.csrf_retry','请重试')));
+});
+$('#bk-list').addEventListener('click', async e=>{
+  const b=e.target.closest('[data-bk-drill]'); if(!b) return;
+  b.disabled=true;
+  await bkPost('/api/backup/drill',{name:b.dataset.bkDrill});
+  b.disabled=false;
+  tickBackup(true);
+});
+
 $('#btn').onclick=async()=>{
-  $('#btn').disabled=true; $('#btn').textContent='采集中…';
+  $('#btn').disabled=true; $('#btn').textContent=t('btn.collecting','采集中…');
   await fetch(BASE+'/api/refresh');
   const t0=Date.now();
   const timer=setInterval(async()=>{
     await tick();
     if(!S.meta?.polling || Date.now()-t0>25000){
       clearInterval(timer);
-      $('#btn').disabled=false; $('#btn').textContent='立即刷新';
+      $('#btn').disabled=false; $('#btn').textContent=t('btn.refresh','立即刷新');
       tickHist();
     }
   },1200);
@@ -1023,6 +1173,11 @@ if(denSel){
   const d0=document.documentElement.getAttribute('data-density')||'normal';
   denSel.value=d0;
   denSel.onchange=applyLook;
+}
+const langSel=$('#lang');
+if(langSel){
+  langSel.value=LANG;
+  langSel.onchange=()=>loadI18n(langSel.value);
 }
 
 /* ---------- 刷新间隔 ---------- */
@@ -1067,7 +1222,7 @@ document.addEventListener('visibilitychange',()=>{
 
 /* ---------- 自定义布局：拖动排序 + 宽度并排 + 显示隐藏（localStorage 持久化） ---------- */
 const LAY_KEY='nasdash.layout';
-const MOD_NAMES={kpis:'总览',trend:'负载趋势',vols:'存储卷',disks:'硬盘 SMART',docker:'容器',raid:'阵列/传感器',warns:'告警'};
+const MOD_NAMES={kpis:'总览',trend:'负载趋势',vols:'存储卷',disks:'硬盘 SMART',docker:'容器',raid:'阵列/传感器',warns:'告警',backup:'备份健康'};
 const DEFAULT_ORDER=Object.keys(MOD_NAMES);
 const SPAN_CYCLE=[6,4,3,2];
 const SPAN_LBL={6:'全宽',4:'2/3 宽',3:'半宽',2:'1/3 宽'};
@@ -1123,7 +1278,7 @@ const layBtn=$('#layBtn'), layReset=$('#layReset');
 layBtn.onclick=()=>{
   EDIT=!EDIT;
   document.body.classList.toggle('editing',EDIT);
-  layBtn.textContent=EDIT?'完成布局':'布局';
+  layBtn.textContent=EDIT?t('btn.layout_done','完成布局'):t('btn.layout','布局');
   layReset.style.display=EDIT?'':'none';
   [...mainEl.querySelectorAll('.mod')].forEach(m=>m.draggable=EDIT);
   if(!EDIT) drawCharts();
@@ -1186,6 +1341,9 @@ document.addEventListener('dragstart',e=>{
 
 applyLayout();
 
+loadI18n(LANG);
+fetchCsrf();
+tickBackup(true);
 tick(); tickHist();
 startPolling();
 setInterval(()=>{ if(S.snap) $('#h-time').textContent=new Date().toLocaleTimeString('zh-CN'); }, 1000);

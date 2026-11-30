@@ -1,18 +1,22 @@
-# 容器化运行（实验性）。
+# NAS Care 一键部署（Docker Compose）。
+# 用法：
+#   cp .env.example .env        # 可选：填 NASCARE_AUTH=user:pass，不填则首次启动自动生成
+#   docker compose up -d        # 启动；看日志拿自动生成的密码：docker compose logs nas-care
+#   docker compose down         # 停止（数据在 ./data，不会丢）
 #
 # 容器里 /proc、df 都是容器自己的视图，只有挂了 pid: host 才能看到真实进程；
-# SMART 与真实卷容量基本不可用，想要完整数据请原生部署（见 README）。
+# SMART 与真实卷容量基本不可用，想要完整数据请原生部署或飞牛 FPK（见 README）。
 services:
-  nas-dash:
+  nas-care:
     build: .
-    container_name: nas-dash
+    container_name: nas-care
     restart: unless-stopped
 
     # 关键：共享宿主 PID 命名空间，才能读到宿主 /proc/stat、/proc/meminfo
     pid: host
 
     ports:
-      # 只绑回环，对外请走反代（deploy/nginx.conf.example）
+      # 只绑回环，对外请走反代；要局域网直连改成 "8066:8066"
       - "127.0.0.1:8066:8066"
 
     volumes:
@@ -26,5 +30,17 @@ services:
 
     environment:
       - TZ=Asia/Shanghai
+      # 认证凭证：.env 里填 NASCARE_AUTH=user:pass；留空则首次启动自动生成，
+      # 密码打在容器日志里（docker compose logs nas-care），并存 /app/data/auth_token
+      - NASCARE_AUTH=${NASCARE_AUTH:-}
+      # 告警（可选）：企业微信/飞书/钉钉/Bark/ntfy 的 Webhook，逗号分隔多个
+      - NASCARE_WEBHOOK_URL=${NASCARE_WEBHOOK_URL:-}
+      # 邮件告警（可选）：见 docs/backup-health.md
+      - NASCARE_SMTP_HOST=${NASCARE_SMTP_HOST:-}
+      - NASCARE_SMTP_PORT=${NASCARE_SMTP_PORT:-587}
+      - NASCARE_SMTP_USER=${NASCARE_SMTP_USER:-}
+      - NASCARE_SMTP_PASS=${NASCARE_SMTP_PASS:-}
+      - NASCARE_SMTP_FROM=${NASCARE_SMTP_FROM:-}
+      - NASCARE_SMTP_TO=${NASCARE_SMTP_TO:-}
 
     # 容器内必须先 bind 0.0.0.0，端口映射才通；镜像 CMD 已经带了这个参数

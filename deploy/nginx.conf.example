@@ -1,10 +1,10 @@
-# NAS Dash 反代示例：Nginx 对外 + Basic 认证 + 只读
+# NAS Care 反代示例：Nginx 对外 + Basic 认证 + 只读
 #
 # 下面这段可以整段放进 server { } 里，也可以作为 1Panel「网站 → 反向代理」
 # 之后追加的 proxy/00_hardening.conf（见 docs/1panel.md）。
 #
 # 记住三条：
-#   1. 只允许 GET/HEAD，其它方法一律 405
+#   1. 只允许 GET/HEAD 和备份接口的 POST，其它方法一律拒绝
 #   2. 公网入口必须清空 X-Trim-* 三个头，否则可以伪造飞牛网关的登录态
 #   3. 用 headers-more 的 more_set_headers 设安全头，避免被 location 里的 add_header 吃掉
 
@@ -23,10 +23,10 @@ server {
     gzip_types text/html application/json text/css application/javascript;
 
     location / {
-        auth_basic           "NAS Dash";
+        auth_basic           "NAS Care";
         auth_basic_user_file /etc/nginx/dash.pass;
 
-        limit_except GET { deny all; }
+        limit_except GET POST { deny all; }  # POST 只用于 /api/backup/* 与 /api/alert/test（仍要 Basic 认证 + CSRF）
 
         proxy_pass         http://127.0.0.1:8066;
         proxy_http_version 1.1;

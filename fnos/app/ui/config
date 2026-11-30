@@ -1,15 +1,15 @@
 {
     ".url": {
-        "nasdash.Application": {
-            "title": "NAS 状态面板",
-            "desc": "CPU / 内存 / 网络 / 存储 / SMART / 容器 / 传感器 实时监控",
-            "icon": "images/icon_{0}.png",
-            "type": "iframe",
-            "protocol": "",
-            "gatewayPrefix": "/app/nasdash",
+        "nas-care.Application": {
+            "allUsers": false,
+            "desc": "NAS 状态监控与备份健康：CPU / 内存 / 网络 / 存储 / SMART / 容器 / 传感器 / 备份",
+            "gatewayPrefix": "/app/nas-care",
             "gatewaySocket": "app.sock",
-            "url": "/app/nasdash/",
-            "allUsers": false
+            "icon": "images/icon_{0}.png",
+            "protocol": "",
+            "title": "NAS Care",
+            "type": "iframe",
+            "url": "/app/nas-care/"
         }
     }
 }

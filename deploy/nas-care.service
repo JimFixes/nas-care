@@ -1,0 +1,26 @@
+[Unit]
+Description=NAS Care - read-only NAS monitoring dashboard
+Documentation=https://github.com/JimFixes/nas-care
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 采集要读 /sys、cgroup 和 smartctl，一般需要 root；
+# 只给 docker 组 + smartctl setuid 的话可以改成普通用户，代价是部分模块为空
+User=root
+WorkingDirectory=/opt/nas-care
+Environment=NASCARE_DATA=/opt/nas-care/data
+ExecStart=/usr/bin/python3 /opt/nas-care/nasdash.py \
+    --mode local --port 8066 --bind 0.0.0.0 --interval 5
+Restart=always
+RestartSec=5
+
+# 只读加固：除了自己的数据目录，不需要写任何地方
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/nas-care/data
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

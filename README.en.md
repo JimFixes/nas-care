@@ -1,193 +1,263 @@
-# NAS Dash
+# NAS Care
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](https://www.python.org/)
-[![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#why)
+[![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#why-it-exists)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#compatibility)
 
-**A NAS dashboard in one Python file and one HTML file.** No third-party packages, no frontend build step. It reads `/proc`, `/sys`, `df`, `smartctl` and `docker`, samples every 5 seconds, keeps a short history, raises warnings, and ships a ready-to-install fnOS (FeiNiu) app package.
-
-![screenshot](docs/screenshot.png)
+**Lightweight NAS status monitoring + backup health checks.** Zero third-party dependencies, zero frontend build — reads directly from `/proc`, `/sys`, `df`, `smartctl`, `docker`, 5-second sampling, built-in history charts and alert explanations; plus a backup health module that watches whether your backups are actually running. Includes a fnOS app package.
 
 > [中文](README.md)
 
-## Why
+> Screenshots pending on-device capture ([see #1](https://github.com/JimFixes/nas-care/issues)). Current UI shares upstream `nas-dash` origin, with added "Backup Health" module and Chinese/English toggle.
 
-There is no shortage of NAS monitoring — what's missing is the "just upload it and it runs" kind. The trade-offs here:
+## Why it exists
 
-- **No dependencies.** No Docker, no Node, no database, no Prometheus. A NAS almost always has `python3`; copy two files and you're done.
-- **Read-only.** It doesn't touch system config or write to disks; the only writes are its own history files.
-- **Cheap to sample.** About 110 ms of CPU per round. SMART is throttled separately (5 min by default) so the panel doesn't keep waking your drives.
-- **Fine on weak hardware.** Low-memory devices and old iPads get a degraded mode: no backdrop blur, DPR capped at 1.5, 5-second refresh by default.
-- **The dashboard itself is adjustable.** Modules can be dragged, resized and hidden; themes and density switch instantly; the layout lives in `localStorage`.
+The market isn't short on NAS monitors; it's short on the "install and it works" kind. This project's trade-offs:
+
+- **No dependencies introduced.** No Docker, Node, database, Prometheus needed. Most NAS boxes have `python3` — drop a few files in and it runs.
+- **Read-only.** Doesn't modify system config, doesn't write to disk; the only writes are its own directory's history data, backup tasks, and auto-generated password.
+- **Low collection overhead.** One sampling round ≈ 110 ms CPU; SMART throttled separately (default 5 min) so the panel won't wake disks.
+- **Won't choke weak devices.** Detects low-memory devices or old iPad Safari and auto-degrades: disables glassmorphism, caps DPR at 1.5, defaults refresh to 5 seconds.
+- **Panel itself is customizable.** Modules can be dragged, resized, hidden; color schemes and density are switchable; config lives in the browser, doesn't touch the server.
+- **Backup health is a first-class feature.** A backup script "saying it succeeded" ≠ "can be restored" — NAS Care labels these separately, flags timeouts red, reminds when restore drills are due.
 
 ## Features
 
-| Module | What it shows | Source |
+| Module | Content | Data Source |
 |---|---|---|
-| Overview | CPU usage/temp, memory + swap, network rate, total capacity | `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, `df` |
-| Trend | Last hour of CPU / memory / network | Server-side ring buffer (8640 points) |
-| Volumes | Per-mount usage, free space, internal vs external | `df -kP` |
-| Disks & SMART | Model, capacity, temperature, power-on hours, reallocated/pending sectors, health verdict | `smartctl` (auto `-d sat` for USB bridges) |
-| Containers | Status and image, **click through for per-container CPU / memory / network** | `docker ps` + cgroup v2 |
-| RAID / sensors | mdadm array state, board/CPU/drive/NVMe temps | `/proc/mdstat`, `sensors` |
-| Warnings | swap pressure, filling volumes, reallocated sectors, high temps, overdue self-test | Built-in rules, sorted in the UI |
+| Overview | CPU usage/freq/temp, memory & swap, network rate, total capacity | `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, `df` |
+| Load Trends | Last 1 hour CPU / memory / network dual charts | Server ring buffer (8640 points) |
+| Volumes | Usage, free space, internal/external flag per mount | `df -kP` |
+| Disks & SMART | Model, capacity, temperature, power-on hours, reallocated/pending sectors, health verdict | `smartctl` (USB bridges auto `-d sat`, devices live-enumerated via `lsblk`) |
+| Containers | Running status & image, **click to see per-container CPU / memory / network details** | `docker ps` + cgroup v2 |
+| Arrays / Sensors | mdadm array status, motherboard/CPU/disk/NVMe temps | `/proc/mdstat`, `sensors` |
+| Alerts | Swap pressure, volume near-full, disk reallocated sectors, overheating, SMART self-test overdue, etc.; **each explains what happened, impact, and how to investigate** | Built-in rules, sorted & displayed on frontend |
+| Backup Health | Task registry, heartbeat reporting, timeout flagged red; three states: **Reported Success / File Check Passed / Restore Verified**; restore drill due reminders | Backup script reports + target directory freshness check |
 
 Interaction:
 
-- **Layout**: drag to reorder, cycle 1/2/3/6-column width, hide modules, reset to default.
-- **Four themes** (night / paper / mono / glass) and three density levels.
-- **Refresh interval 1–60 s**, persisted in `localStorage`; polling pauses in background tabs.
-- **ETag / 304** responses: unchanged data is never re-sent.
+- **Free layout**: Drag modules to reorder, cycle widths, hide, one-click restore defaults.
+- **Four color schemes**: Night (default) / Paper / Mono / Glass, three density levels; **Chinese/English one-click toggle** (top-right language selector).
+- **Refresh interval 1–60 sec**, persisted in `localStorage`; background tabs auto-pause.
+- **Server-side ETag / 304**: No retransmit if data unchanged, saves bandwidth and power on weak networks and low-end devices.
 
-## Quick start
+## Quick Start
 
-### 1. Run it on the NAS (recommended)
+### Method 1: Docker Compose (recommended)
 
 ```bash
-mkdir -p /opt/nasdash && cd /opt/nasdash
-curl -fsSLO https://raw.githubusercontent.com/jhonlinus/nas-dash/main/nasdash.py
-curl -fsSLO https://raw.githubusercontent.com/jhonlinus/nas-dash/main/index.html
+git clone https://github.com/JimFixes/nas-care.git
+cd nas-care
+cp .env.example .env   # optional: fill NASCARE_AUTH=user:pass, else auto-generated on first start
+docker compose up -d
+```
+
+Open `http://<NAS-IP>:8066`. Port defaults to loopback only (`127.0.0.1:8066`); for direct LAN access, change the mapping in `docker-compose.yml`. On first start without a password, it's printed in container logs (`docker compose logs nas-care`) and stored in `data/auth_token` (0600).
+
+### Method 2: FeiNiu fnOS App
+
+1. Download `fnos/dist/nas-care-0.1.0.fpk` (see [Releases](https://github.com/JimFixes/nas-care/releases))
+2. FeiNiu Desktop → App Center → Settings → Manual Install App → pick `.fpk` file
+3. "NAS Care" appears on desktop, click to use
+
+It routes through FeiNiu unified gateway (`/app/nas-care/`), no port occupied, external access via FN Connect works too. Details in [`docs/fnos.md`](docs/fnos.md).
+
+### Method 3: One-click install script (native deploy)
+
+```bash
+git clone https://github.com/JimFixes/nas-care.git
+cd nas-care
+./scripts/install.sh --dry-run   # preview what it does
+./scripts/install.sh              # installs to /opt/nas-care
+cd /opt/nas-care && ./nas-care.sh
+```
+
+Script downloads release artifacts from Gitee first, falls back to GitHub (doesn't rely on `raw.githubusercontent.com`); upgrades don't overwrite `data/` or `.env`, failed installs auto-rollback, also supports `./scripts/install.sh --rollback` for manual rollback.
+
+### Method 4: Run directly on NAS
+
+```bash
+git clone https://github.com/JimFixes/nas-care.git
+cd nas-care
 python3 nasdash.py --mode local --port 8066
 ```
 
-Open `http://<nas-ip>:8066`. It binds to `127.0.0.1` by default; add `--bind 0.0.0.0` for LAN access.
+Defaults to listening on `0.0.0.0:8066` + enforced password. For local reverse proxy only, add `--bind 127.0.0.1`.
 
-### 2. Watch a remote NAS from your laptop
+### Method 5: Local UI viewing remote NAS
+
+Local machine (Windows/macOS both work) only displays; collection runs via SSH on the NAS:
 
 ```bash
 python3 nasdash.py --mode ssh --remote 'ssh -o BatchMode=yes root@nas.local {cmd}' --port 8066
 ```
 
-`--remote` is any command template that runs a command non-interactively — a bastion script, `docker exec`, `sshpass`, whatever:
+`--remote` just needs to non-interactively execute a command (use key auth, **not** `sshpass` with plaintext password — password would enter command history and process list).
+
+### Method 6: systemd
 
 ```bash
---remote 'python3 jssh.py exec my-nas {cmd}'
---remote 'docker exec nas-dash {cmd}'
+sudo install -m 755 nasdash.py /opt/nas-care/nasdash.py
+sudo install -m 644 index.html /opt/nas-care/index.html
+sudo install -m 644 deploy/nas-care.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now nas-care
 ```
 
-### 3. systemd
+Change port/args by editing `ExecStart` in the service file.
+
+## How Backup Health works
+
+1. Register a task in the panel's "Backup Health" module: task name, target path (absolute path where backup lands), expected interval (hours), drill interval (days).
+2. After backup script finishes, report a heartbeat once (`status` = `success` or `failed`):
 
 ```bash
-sudo install -m 755 nasdash.py /opt/nasdash/nasdash.py
-sudo install -m 644 index.html /opt/nasdash/index.html
-sudo install -m 644 deploy/nas-dash.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now nas-dash
+# Get CSRF Token first (rotates on each startup)
+CSRF=$(curl -s -u admin:your_password http://<NAS-IP>:8066/api/csrf | python3 -c "import sys,json;print(json.load(sys.stdin)['csrf'])")
+curl -u admin:your_password -X POST http://<NAS-IP>:8066/api/backup/report \
+  -H "Content-Type: application/json" -H "X-NasCare-CSRF: $CSRF" \
+  -d '{"name":"Photo backup","status":"success"}'
 ```
 
-Listens on `127.0.0.1:8066`; put a reverse proxy in front of it.
+3. The panel shows each task in one of these states:
+   - **Reported Success**: the script reported success within the expected interval;
+   - **File Check Passed**: the target directory actually has recent new files (checked with `stat` only, contents never read);
+   - **Restore Verified**: you actually did a restore drill and tapped "Drill check-in" — only this state means the backup can really be restored;
+   - **Overdue / Reported Failure**: no report within the expected interval, or the script reported failure — flagged red and can trigger an alert.
+4. When the drill interval is due, the task reminds you "Restore drill due" — restore a few files, verify they open, come back and tap "Drill check-in".
 
-### 4. fnOS (FeiNiu) app
+Full guide: [`docs/backup-health.md`](docs/backup-health.md).
 
-`fnos/` is a complete fpk project, and a prebuilt package is included:
+## Alert channels
 
-1. App Center → Settings → Install app manually → pick `fnos/dist/nasdash-*.fpk`
-2. A "NAS 状态面板" icon appears on the desktop
+When a backup fails, goes overdue, or recovers, NAS Care can notify your own channel (**only on state change, no spam**):
 
-It is served through the fnOS gateway at `/app/nasdash/`, so it uses no port and works over FN Connect from outside. Details in [`fnos/README.md`](fnos/README.md) (Chinese).
+| Channel | Config |
+|---|---|
+| Generic Webhook | Env var `NASCARE_WEBHOOK_URL` (WeCom / Feishu / DingTalk / Bark / ntfy all work, JSON POST), comma-separated for multiple; or `--webhook-url` at startup |
+| Email | Env vars `NASCARE_SMTP_HOST/PORT/USER/PASS/FROM/TO` (STARTTLS supported), password kept in memory only |
 
-### 5. Docker (experimental)
+No Telegram: NAS boxes in mainland China cannot reach Telegram directly — pushing it would only generate "cannot connect to API" tickets. Test a channel with `curl -X POST /api/alert/test` (auth + CSRF required).
 
-```bash
-docker compose up -d
-```
+## Parameters
 
-Inside a container, `/proc` and `df` show the container's own view, so only part of the metrics are meaningful. Host data requires `pid: host` plus bind mounts for `/sys` and `docker.sock` — see the comments in `docker-compose.yml`.
-
-## Options
-
-| Flag | Default | Description |
+| Flag | Default | Notes |
 |---|---|---|
-| `--mode` | `local` | `local` samples the host; `ssh` delegates to `--remote` |
-| `--remote` | empty | Command template for `ssh` mode; `{cmd}` is the placeholder |
-| `--port` | `8066` | TCP port, `0` disables TCP |
-| `--bind` | `127.0.0.1` | Bind address; use `0.0.0.0` in containers or for LAN access |
-| `--sock` | empty | Extra Unix socket listener (fnOS gateway, e.g. `$TRIM_APPDEST/app.sock`) |
-| `--auth` | empty | HTTP Basic auth as `user:pass`; empty = no auth |
-| `--interval` | `30` | Server-side sampling interval in seconds |
-| `--redact` | off | Hide drive serial numbers |
-| `--no-sample` | off | Serve the cached snapshot without sampling (UI work, screenshots) |
-| `--no-gateway-trust` | off | Ignore the login identity injected by the fnOS gateway |
-| `--debug` | off | Log HTTP requests to `data/requests.log` |
+| `--mode` | `local` | `local` reads this machine; `ssh` hands off to `--remote` |
+| `--remote` | empty | Command template for `ssh` mode, `{cmd}` is the placeholder |
+| `--port` | `8066` | TCP port, `0` = don't listen |
+| `--bind` | `0.0.0.0` | Listen address; `127.0.0.1` for local reverse-proxy only |
+| `--sock` | empty | Extra Unix Socket listener (FeiNiu gateway, e.g. `$TRIM_APPDEST/app.sock`) |
+| `--auth` | auto-generated | HTTP Basic auth, `user:pass`; if omitted, a random Token is generated on first start (printed once, saved to `data/auth_token`, 0600); also via env var `NASCARE_AUTH` |
+| `--allowed-hosts` | empty | Extra Host whitelist, comma-separated |
+| `--drop-user` | empty | Drop privileges to this user after binding the port (needs root to start) |
+| `--redact` / `--no-redact` | hidden by default | Hide disk serial numbers / show them (not recommended) |
+| `--webhook-url` | empty | Alert Webhook, repeatable |
+| `--smtp-host/port/user/pass/from/to` | empty | Email alert config (also via env vars) |
+| `--interval` | `30` | Sampling interval in seconds (server-side, unrelated to page refresh) |
+| `--no-sample` | off | Read cache only, no active sampling (for frontend work / screenshots) |
+| `--no-gateway-trust` | off | Don't trust the FeiNiu gateway login headers |
+| `--debug` | off | Write HTTP requests to `data/requests.log` |
 
-The data directory defaults to `data/` next to the script and can be overridden with `NASDASH_DATA`.
+Data directory via env var `NASCARE_DATA` (legacy name `NASDASH_DATA` still works), default `data/` next to the script (history + latest snapshot + backup tasks + auto-generated password, survives restarts).
 
 ## Security
 
-The defaults are "loopback only, no auth" — i.e. reachable from the NAS itself. Exposing it means putting an authenticating proxy in front:
+Default is "listen on LAN + enforced password" — **no password, no entry**. Before exposing further:
 
-```nginx
-location / {
-    auth_basic "NAS Dash";
-    auth_basic_user_file /etc/nginx/dash.pass;
+- **Auth is mandatory.** Without `--auth` / `NASCARE_AUTH`, a random Token is generated on first start, printed once to the log and saved to `data/auth_token` (0600); reused on restart; change it with `--auth user:pass`.
+- **Monitoring only, no control.** No API starts/stops containers, deletes files, or changes config; the only write APIs are backup task registration, heartbeat report, drill check-in, and alert test — all require auth + CSRF Token.
+- **Host whitelist.** Loopback, `localhost`, private IPs, `.local`, and the machine hostname are allowed; everything else gets 403 (anti DNS-rebinding); the Unix Socket behind the FeiNiu gateway skips the Host check.
+- **Serial numbers hidden by default**, only returned with explicit `--no-redact`.
+- **Don't expose the panel directly to the internet.** It shows container names, volume usage, disk health, and more; use a reverse proxy + HTTPS with another auth layer in front. See [`deploy/nginx.conf.example`](deploy/nginx.conf.example) — two things to note:
+  - Only allow `GET`/`POST`, and `POST` only for `/api/backup/*` and `/api/alert/test`;
+  - A public entry must strip the `X-Trim-*` headers, or anyone can fake the FeiNiu gateway login.
+- **Gateway trust (`X-Trim-*`) only accepts requests from 127.0.0.1**, so a reverse proxy in front must clear those three headers.
 
-    proxy_pass http://127.0.0.1:8066;
-    proxy_set_header Host $host;
-    # identity headers injected by the fnOS gateway — strip them on public entry points
-    proxy_set_header X-Trim-Userid "";
-    proxy_set_header X-Trim-Username "";
-    proxy_set_header X-Trim-Isadmin "";
-    limit_except GET { deny all; }
-}
-```
-
-A full example lives in [`deploy/nginx.conf.example`](deploy/nginx.conf.example).
-
-Three things worth repeating:
-
-- **Never expose `--bind 0.0.0.0 --port 8066` to the internet.** The panel shows container names, volume usage and drive health.
-- **`--redact` only hides serial numbers**, it is not authentication.
-- **Gateway trust (`X-Trim-*`) is only honoured from 127.0.0.1**, so a reverse proxy must clear those headers.
+Full security notes: [`SECURITY.md`](SECURITY.md).
 
 ## How it works
 
 ```
-        every N seconds                          per request
+            every N sec                              per request
  ┌──────────────────────────┐          ┌──────────────────────────┐
- │ one bash sampling script │          │ /api/snapshot → last snap │
- │  @@HOST @@MEM @@CPU ...  │  ──────► │ /api/history  → points    │
- │ parsed into a dict       │  cache   │ /api/refresh  → sample now│
- └──────────────────────────┘          └──────────────────────────┘
-              │                                      │
+ │ bash collection script   │          │ /api/snapshot → latest    │
+ │ (one round trip)         │          │ /api/history  → history   │
+ │  @@HOST @@MEM @@CPU ...   │  ──────► │ /api/refresh  → sample now│
+ │ parsed into snapshot dict│  cached  │ /api/backup   → backup    │
+ └──────────────────────────┘          │ /api/i18n     → UI strings│
+              │                         └──────────────────────────┘
               └──────────► data/history.json ────────┘
 ```
 
-- Sampling is a **single bash round trip** that prints `@@SECTION` blocks; Python parses them. One process spawn per round, which matters in `ssh` mode.
-- Container metrics skip `docker stats` (fixed 2-second latency, worse with more containers) and read cgroup v2 `cpu.stat` / `memory.current` directly — cost is nearly independent of container count.
-- The frontend is vanilla JS + Canvas: no framework, no build step.
-- Weak devices get `<html data-lite>` (`navigator.deviceMemory <= 2` or iOS < 16), which disables `backdrop-filter`, caps DPR and relaxes the refresh interval.
+- Collection is **one bash script** emitting `@@NAME`-separated sections, parsed by Python. One process round trip per sample — matters most in `ssh` mode.
+- Platform differences live in `adapters/`: generic Linux (`/proc`, `df`, `smartctl`, `docker`), FeiNiu fnOS, Synology (experimental); `nasdash.py` keeps only platform-neutral parsing and HTTP.
+- Container stats don't call `docker stats` (fixed 2 s delay, slower with more containers) — they read cgroup v2 `cpu.stat` / `memory.current` directly, cost barely depends on container count.
+- Frontend is vanilla JS + Canvas, no framework, no build step; `index.html` opens standalone in a browser (just without data).
+- Weak-device detection: `navigator.deviceMemory <= 2` or iOS < 16 adds `data-lite` to `<html>`, disabling `backdrop-filter`, capping DPR, defaulting refresh to 5 s.
 
-## Layout
+## Directory structure
 
 ```
 .
-├── nasdash.py              # server: sampling + parsing + HTTP (single file, no deps)
-├── index.html              # frontend: layout, charts, themes (single file, no build)
+├── nasdash.py              # Server: collection + parsing + HTTP (zero deps)
+├── backup.py               # Backup health: tasks, heartbeat, three states, drills
+├── alerts.py               # Alert channels: generic Webhook + email
+├── adapters/               # Platform layer: linux.py / fnos.py / synology.py (experimental)
+├── i18n/                   # UI strings: zh.json / en.json
+├── index.html              # Frontend: layout, charts, themes, backup health (single file, no build)
 ├── Dockerfile
 ├── docker-compose.yml
+├── .env.example
 ├── deploy/
-│   ├── nas-dash.service
-│   └── nginx.conf.example
+│   ├── nas-care.service    # systemd unit
+│   └── nginx.conf.example  # Reverse proxy + auth + strip X-Trim headers
+├── scripts/
+│   ├── install.sh          # One-click install (Gitee first, --dry-run, rollback)
+│   ├── build-fpk.sh        # Sync files + build FeiNiu FPK
+│   ├── ci-i18n-check.py    # CI: i18n completeness
+│   └── ci-smoke-test.py    # CI: API smoke test
 ├── docs/
-│   ├── screenshot.png
-│   └── 1panel.md           # 1Panel site layout notes (Chinese)
-└── fnos/                   # fnOS app project (fpk)
+│   ├── install.md
+│   ├── fnos.md
+│   ├── backup-health.md
+│   ├── troubleshooting.md
+│   ├── privacy.md
+│   └── 1panel.md           # 1Panel site layout (how a native site shows up in the panel)
+├── .github/workflows/ci.yml
+└── fnos/                   # FeiNiu fnOS app project (fpk)
+    ├── manifest
+    ├── config/privilege    # run-as: root (reads /sys, cgroup, docker)
+    ├── cmd/main            # Lifecycle script
+    ├── app/server/         # Embedded nasdash.py + index.html + adapters/ + i18n/
+    ├── app/ui/config       # Desktop entry: socket-type gateway
+    └── dist/*.fpk          # Built package
 ```
 
 ## Compatibility
 
-- **OS**: any Linux with `/proc` (Synology, fnOS, TrueNAS, regular distros). BSD/macOS untested.
+- **Systems**: any Linux with `/proc` (FeiNiu, Synology, TrueNAS, regular distros). BSD/macOS not adapted.
 - **Python**: 3.8+, standard library only.
-- **Optional tools**: `docker`, `smartctl`, `sensors`, `mdadm`. Missing ones just leave their module empty.
-- **Windows**: `--mode ssh` only; local sampling needs `/proc`.
-- **Privileges**: SMART and `docker ps` need root (or the docker group + a setuid `smartctl`). Running unprivileged just hides those two modules.
+- **Optional deps**: `docker` (containers), `smartctl` (SMART), `sensors` (temperatures), `mdadm` (arrays). Missing one just leaves its module empty.
+- **Windows**: `--mode ssh` only, to view a remote NAS; local collection needs `/proc`.
+- **Privileges**: reading SMART and `docker ps` needs root (or docker group + setuid `smartctl`). Non-root still runs, with two modules empty; `--drop-user` drops privileges after binding the port.
+
+## Privacy
+
+No user data collected, no telemetry. The only writes are your own `data/` directory: history, latest snapshot, backup tasks, reports, auto-generated password. Alerts go only to the Webhook/email you configured. See [`docs/privacy.md`](docs/privacy.md).
 
 ## Known limitations
 
-- History lives in memory + one JSON file, 8640 points (~12 h at 5 s). No long-term storage; use Prometheus if you need that.
-- Warnings are UI-only — no push notifications. Poll `/api/snapshot` and forward the `warnings` array if you want them elsewhere.
-- Single host only, no aggregation.
+- History lives in memory + one JSON file, 8640 samples (~12 h at 5 s intervals), no long-term storage. For long-term data, hook up Prometheus.
+- Alerts are Webhook + email only — no Telegram or Bark push; read the `warnings` field of `/api/snapshot` to forward elsewhere.
+- Single machine only, no multi-host aggregation.
+- Synology support is experimental (placeholder `adapters/synology.py`; v0.1 targets FeiNiu fnOS + generic Linux).
+- In Docker, SMART and real volume sizes are mostly unavailable — use native install or the FeiNiu FPK for full data.
+
+## Docs
+
+- [Install guide](docs/install.md) · [FeiNiu FPK](docs/fnos.md) · [Backup health](docs/backup-health.md) · [Troubleshooting](docs/troubleshooting.md) · [Privacy](docs/privacy.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## License
 
-[MIT](LICENSE) © 2026 JhonLinus
+[MIT](LICENSE) © 2026 JhonLinus; NAS Care is continued by [JimFixes](https://github.com/JimFixes) on that base (fork of [jhonlinus/nas-dash](https://github.com/jhonlinus/nas-dash)).

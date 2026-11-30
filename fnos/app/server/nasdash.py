@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NAS Dash — 单文件 NAS 状态面板
-================================
-零第三方依赖，只读 /proc、df、smartctl、docker ps。
+NAS Care — 轻量级 NAS 状态监控与备份健康检查
+================================================
+Fork 自 jhonlinus/nas-dash（MIT），中文增强版。
+
+零第三方依赖，只读 /proc、df、smartctl、docker ps；另有备份健康
+模块：备份任务登记 + 心跳上报 + 超时标红 + 恢复演练提醒。
 
 两种运行模式:
   local : 直接在 NAS 上跑（读本机 /proc）
@@ -11,17 +14,27 @@ NAS Dash — 单文件 NAS 状态面板
 
 用法:
   python3 nasdash.py --mode local --port 8066
-  python3 nasdash.py --mode ssh --remote 'ssh root@nas.local {cmd}' --port 8066
+  python3 nasdash.py --mode ssh --remote 'ssh -o BatchMode=yes root@nas.local {cmd}' --port 8066
+
+安全要点（v0.1）：
+  - 默认监听局域网 + 强制密码/Token，不给密码不启动
+    （没给 --auth 时首次启动生成随机 Token，打印一次并存 data/ 目录）
+  - 只监控、不控制：没有任何启停容器、删文件、改配置的接口
+  - 不收集用户数据、不遥测；告警只发到用户自己配的 Webhook/邮箱
 """
 
 import argparse
 import base64
 import copy
 import hmac
+import ipaddress
 import json
 import os
+import pwd
 import re
+import secrets
 import shlex
+import socket
 import socketserver
 import subprocess
 import sys
@@ -31,76 +44,23 @@ from collections import deque
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import alerts
+import backup
+from adapters.linux import (CG_SHELL_SCRIPT, IO_SCRIPT, PHYS_IF,
+                            SAMPLE_SCRIPT, SMART_SCRIPT)
+
+VERSION = "0.1.0"
+PRODUCT = "NAS Care"
+
 HERE = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("NASDASH_DATA") or (HERE / "data"))
+DATA = Path(os.environ.get("NASCARE_DATA") or os.environ.get("NASDASH_DATA")
+             or (HERE / "data"))
 DATA.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------- 采集脚本
-
-SAMPLE_SCRIPT = r"""
-export LC_ALL=C
-echo "@@HOST"
-hostname; uname -r; cat /proc/uptime; cat /proc/loadavg; nproc
-echo "@@MEM"
-grep -E "^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree|Shmem|SReclaimable):" /proc/meminfo
-echo "@@DF"
-df -kP -x tmpfs -x devtmpfs -x overlay -x efivarfs -x squashfs -x fuse.gvfsd-fuse 2>/dev/null
-echo "@@RAID"
-head -20 /proc/mdstat 2>/dev/null
-echo "@@DISK"
-lsblk -d -o NAME,MODEL,SIZE,ROTA,TYPE 2>/dev/null
-echo "@@TEMP"
-sensors 2>/dev/null
-echo "@@DOCKER"
-timeout 6 docker ps --no-trunc --format "{{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Image}}" 2>/dev/null | head -80
-echo "@@CPU"
-grep -E "^cpu[0-9 ]" /proc/stat
-echo "@@NET"
-cat /proc/net/dev
-echo "@@END"
-"""
-
-# 仅 ssh 模式需要：远端没有共享 /sys，只能让 shell 帮忙读 cgroup
-CG_SHELL_SCRIPT = r"""
-export LC_ALL=C
-echo "@@CGROUP"
-for f in /sys/fs/cgroup/system.slice/docker-*.scope; do
-  [ -r "$f/cpu.stat" ] || continue
-  b=${f##*/}; id=${b#docker-}; id=${id%.scope}
-  cu=$(awk '/^usage_usec/{print $2; exit}' "$f/cpu.stat" 2>/dev/null)
-  mc=$(cat "$f/memory.current" 2>/dev/null)
-  in=$(awk '/^inactive_file/{print $2; exit}' "$f/memory.stat" 2>/dev/null)
-  echo "CG $id ${cu:-0} ${mc:-0} ${in:-0}"
-done
-echo "@@END"
-"""
-
-IO_SCRIPT = r"""
-export LC_ALL=C
-echo "@@CPU"
-grep -E "^cpu[0-9 ]" /proc/stat
-echo "@@NET"
-cat /proc/net/dev
-echo "@@END"
-"""
-
-SMART_SCRIPT = r"""
-export LC_ALL=C
-echo "@@SMART"
-for d in /dev/sda /dev/sdb /dev/sdc /dev/sdd /dev/nvme0n1 /dev/nvme1n1 ; do
-  [ -b "$d" ] || continue
-  out=$(smartctl -H -i -A "$d" 2>&1)
-  case "$out" in
-    *"Unable to detect"*|*"Unknown USB"*|*"unsupported"*)
-      out=$(smartctl -H -i -A -d sat "$d" 2>&1) ;;
-  esac
-  echo "--DEV $d"
-  echo "$out"
-done
-echo "@@END"
-"""
-
-PHYS_IF = re.compile(r"^(enp|eno|eth|wlan|bond|enx|usb)")
+# 脚本常量已移到 adapters/linux.py（分层：平台差异进 adapters，
+# nasdash.py 只留平台中立的解析与 HTTP）。SMART 设备不再写死，
+# 由脚本内 lsblk 实时枚举。
 
 
 # ---------------------------------------------------------------- 执行器
@@ -118,9 +78,9 @@ class Runner:
     def remote_argv(self, cmd):
         """把 --remote 模板展开成 argv。模板用 {cmd} 占位，没占位就追加到末尾。
 
-        只要能非交互执行命令的东西都能接：
+        只要能非交互执行命令的东西都能接（请用密钥登录，不要用
+        sshpass 明文密码——密码会进命令行历史与进程列表）：
           ssh -o BatchMode=yes root@nas {cmd}
-          sshpass -p xxx ssh root@nas {cmd}
           docker exec nas-dash {cmd}
           python3 jssh.py exec mynas {cmd}      # JumpServer 之类的跳板机脚本
         """
@@ -684,41 +644,54 @@ def build_snapshot(runner, smart_cache):
     if mem["swap_pct"] >= 90 and mem["swap_total_kb"]:
         warnings.append({"level": "danger", "title": "交换分区几乎用尽",
                          "text": "swap 已用 %s / %s（%.0f%%），物理内存长期吃紧，建议查内存占用 top 或加内存。"
-                                 % (gb(mem["swap_used_kb"] * 1024), gb(mem["swap_total_kb"] * 1024), mem["swap_pct"])})
+                                 % (gb(mem["swap_used_kb"] * 1024), gb(mem["swap_total_kb"] * 1024), mem["swap_pct"]),
+                         "detail": "发生了什么：物理内存不够用了，系统在用硬盘当内存。影响：速度变慢，严重时应用会被杀掉。怎么查：看容器明细里哪个容器吃内存最多，停掉或限流它；长期吃紧就加内存。"})
     elif mem["swap_pct"] >= 60 and mem["swap_total_kb"]:
         warnings.append({"level": "warn", "title": "交换分区使用偏高",
-                         "text": "swap 已用 %.0f%%。" % mem["swap_pct"]})
+                         "text": "swap 已用 %.0f%%。" % mem["swap_pct"],
+                         "detail": "发生了什么：内存开始吃紧，系统已动用一部分交换分区。影响：暂时不严重，但再涨会变慢。怎么查：看容器明细的内存一列，找出占用最大的容器。"})
     if mem["used_pct"] >= 90:
-        warnings.append({"level": "danger", "title": "内存占用过高", "text": "物理内存已用 %.0f%%。" % mem["used_pct"]})
+        warnings.append({"level": "danger", "title": "内存占用过高",
+                         "text": "物理内存已用 %.0f%%。" % mem["used_pct"],
+                         "detail": "发生了什么：物理内存快用完了。影响：新起的应用可能起不来，系统可能杀进程。怎么查：看容器明细里哪个容器占内存最多，先停掉不重要的，再考虑加内存。"})
     for v in vols:
         if v["pct"] >= 92:
             warnings.append({"level": "danger", "title": "存储空间告急 · %s" % v["label"],
-                             "text": "%s 已用 %.0f%%，剩余 %s。" % (v["mount"], v["pct"], gb(v["avail"]))})
+                             "text": "%s 已用 %.0f%%，剩余 %s。" % (v["mount"], v["pct"], gb(v["avail"])),
+                             "detail": "发生了什么：这个卷快满了。影响：写不进新数据，备份会失败，严重时应用起不来。怎么查：先清旧快照、旧备份、下载缓存；再看备份健康里哪些备份目标占地方最大；还不够就扩容。"})
         elif v["pct"] >= 85:
             warnings.append({"level": "warn", "title": "存储空间偏高 · %s" % v["label"],
-                             "text": "%s 已用 %.0f%%。" % (v["mount"], v["pct"])})
+                             "text": "%s 已用 %.0f%%。" % (v["mount"], v["pct"]),
+                             "detail": "发生了什么：这个卷用量过 85%。影响：暂时能用，但要提前规划。怎么查：看看是大文件、旧备份还是容器镜像占地方，提前清一波，别等到 92% 再处理。"})
     for s in smart:
         if s.get("risk", 0) >= 3:
             warnings.append({"level": "danger", "title": "硬盘风险 · %s" % s.get("model", s["dev"]),
-                             "text": "；".join(s.get("notes") or ["SMART 异常"]) + "。建议尽快备份并准备换盘。"})
+                             "text": "；".join(s.get("notes") or ["SMART 异常"]) + "。建议尽快备份并准备换盘。",
+                             "detail": "发生了什么：SMART 指标已到危险线（自检未通过/待映射扇区/不可修复扇区等）。影响：这块盘随时可能坏，数据有丢失风险。怎么查：先确认备份是最新的、能恢复（看备份健康模块），再准备换盘；换盘前别做大写入。"})
         elif s.get("risk", 0) == 2:
             warnings.append({"level": "warn", "title": "硬盘注意 · %s" % s.get("model", s["dev"]),
-                             "text": "；".join(s.get("notes") or [])})
+                             "text": "；".join(s.get("notes") or []),
+                             "detail": "发生了什么：SMART 有轻微异常（重分配扇区、温度偏高、寿命消耗等）。影响：短期能用，但要盯着。怎么查：记下这块盘，定期复查 SMART；备份策略里把它标成高风险。"})
     for r in raid:
         if r.get("degraded") or not r.get("active"):
             warnings.append({"level": "danger", "title": "阵列降级 · %s" % r["dev"],
-                             "text": "%s 状态异常：%s" % (r["dev"], r["detail"])})
+                             "text": "%s 状态异常：%s" % (r["dev"], r["detail"]),
+                             "detail": "发生了什么：阵列有盘掉线或不同步，冗余已失效。影响：再坏一块盘数据就没了。怎么查：先确认是哪块盘掉线，再备份、再重建；别直接拔盘。"})
     if load[0] > cores_n * 1.5:
         warnings.append({"level": "warn", "title": "负载偏高",
-                         "text": "1 分钟负载 %.2f，共 %d 核。" % (load[0], cores_n)})
+                         "text": "1 分钟负载 %.2f，共 %d 核。" % (load[0], cores_n),
+                         "detail": "发生了什么：CPU 排队任务太多。影响：操作变卡，定时任务可能延迟。怎么查：看 CPU 明细里哪个进程/容器在跑满，再决定限流还是等它跑完。"})
     t = temps.get("cpu")
     if t and t >= 85:
-        warnings.append({"level": "danger", "title": "CPU 温度过高", "text": "CPU 封装温度 %.0f°C。" % t})
+        warnings.append({"level": "danger", "title": "CPU 温度过高", "text": "CPU 封装温度 %.0f°C。" % t,
+                         "detail": "发生了什么：CPU 温度已到 85°C 以上。影响：会降频，长期高温伤硬件。怎么查：检查风扇转不转、出风口堵没堵、硅脂是不是干了；先清灰再看。"})
     elif t and t >= 78:
-        warnings.append({"level": "warn", "title": "CPU 温度偏高", "text": "CPU 封装温度 %.0f°C。" % t})
+        warnings.append({"level": "warn", "title": "CPU 温度偏高", "text": "CPU 封装温度 %.0f°C。" % t,
+                         "detail": "发生了什么：CPU 温度偏高。影响：暂时不危险，但夏天或高负载下可能继续涨。怎么查：看看是不是某个容器在持续跑满 CPU，再检查散热。"})
     if CFG.get("redact"):
         for d in smart:
-            d["serial"] = "" if d.get("serial") else d.get("serial")
+            if d.get("serial"):
+                d["serial"] = ""
         for c in docker:
             c["image"] = ""
     strip_internal(docker)
@@ -759,8 +732,12 @@ def gb(b):
 
 # ---------------------------------------------------------------- 状态机
 
-CFG = {"auth": None, "redact": False, "trust_gateway": True, "debug": False,
-       "logfile": str(DATA / "requests.log")}
+# redact 默认开：序列号与镜像名默认不返回（只在用户显式 --no-redact 时返回）。
+# auth 默认强制：不给 --auth/NASCARE_AUTH 时首次启动生成随机 Token
+# （打印一次并存 data/auth_token，0600），无密码不启动。
+CFG = {"auth": None, "redact": True, "trust_gateway": True, "debug": False,
+       "logfile": str(DATA / "requests.log"),
+       "allowed_hosts": [], "csrf_token": "", "alert_cfg": {}}
 
 STATE = {
     "snapshot": None,
@@ -772,6 +749,7 @@ STATE = {
     "poll_count": 0,
     "interval": 30,
     "mode": "local",
+    "platform": "linux",
 }
 
 
@@ -882,8 +860,10 @@ class Handler(SimpleHTTPRequestHandler):
         return rest, None
 
     def _authorized(self):
-        if not CFG["auth"]:
-            return True
+        # 认证是强制的：CFG["auth"] 一定有值（main 里没给就自动生成）。
+        # 没配好就直接拒绝，绝不无认证放行。
+        if not CFG.get("auth"):
+            return False
         # 飞牛统一网关已校验飞牛登录态并注入 X-Trim-Userid，此时不再要 Basic 密码。
         # 仅信任回环来源（网关在本机），公网反代侧会清空 X-Trim-* 头，防止伪造绕过。
         if CFG.get("trust_gateway") and self.headers.get("X-Trim-Userid"):
@@ -899,6 +879,60 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             return False
         return hmac.compare_digest(pair, CFG["auth"])
+
+    def _check_host(self):
+        """Host 白名单（只对 TCP 连接生效，Unix Socket 走网关的不查）。
+
+        允许：回环/localhost、内网 IP 字面量、*.local、本机主机名、
+        --allowed-hosts 里列出的。其它 Host 一律 403，防 DNS rebinding。
+        """
+        if getattr(self.server, "is_unix_socket", False):
+            return True
+        host = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+        if not host:
+            return False
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return True
+        if host.endswith(".local"):
+            return True
+        if host in (CFG.get("allowed_hosts") or []):
+            return True
+        try:
+            hostname = socket.gethostname().lower()
+            if host == hostname or host == hostname.split(".")[0]:
+                return True
+        except Exception:
+            pass
+        try:
+            ip = ipaddress.ip_address(host)
+            return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+        except ValueError:
+            return False
+
+    def _check_csrf(self):
+        """写入接口的 CSRF 校验：Origin 必须同源，且带正确的 token。"""
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            from urllib.parse import urlparse
+            o_host = (urlparse(origin).hostname or "").lower()
+            h_host = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+            if o_host and o_host != h_host:
+                return False
+        token = self.headers.get("X-NasCare-CSRF") or ""
+        return bool(CFG.get("csrf_token")) and hmac.compare_digest(
+            token, CFG["csrf_token"])
+
+    def _read_json(self):
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
+        if ln <= 0 or ln > 64 * 1024:
+            return None
+        try:
+            return json.loads(self.rfile.read(ln).decode("utf-8"))
+        except Exception:
+            return None
 
     def _json(self, obj, code=200, etag=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -942,9 +976,11 @@ class Handler(SimpleHTTPRequestHandler):
         # 只放行首页与只读 API，其余一律 404（防止 data/ 目录被下载）
         if path not in ("/", "/index.html") and not path.startswith("/api/"):
             return self.send_error(404)
+        if not self._check_host():
+            return self._json({"error": "forbidden host"}, code=403)
         if not self._authorized():
             self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="NAS Monitor"')
+            self.send_header("WWW-Authenticate", 'Basic realm="NAS Care"')
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -963,6 +999,9 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({
                 "snapshot": snap,
                 "meta": {
+                    "product": PRODUCT, "version": VERSION,
+                    "platform": STATE.get("platform", "linux"),
+                    "backup": backup_summary(),
                     "mode": STATE["mode"], "interval": STATE["interval"],
                     "last_ok": STATE["last_ok"], "error": STATE["last_error"],
                     "polling": STATE["polling"], "now": int(time.time()),
@@ -976,10 +1015,77 @@ class Handler(SimpleHTTPRequestHandler):
                 STATE["last_manual"] = time.time()
                 threading.Thread(target=one_shot, daemon=True).start()
             return self._json({"ok": True})
+        if path == "/api/csrf":
+            return self._json({"csrf": CFG.get("csrf_token") or ""})
+        if path == "/api/i18n":
+            from urllib.parse import parse_qs
+            lang = (parse_qs(qs).get("lang") or ["zh"])[0][:5]
+            if lang not in ("zh", "en"):
+                lang = "zh"
+            try:
+                obj = json.loads(
+                    (HERE / "i18n" / (lang + ".json")).read_text(
+                        encoding="utf-8"))
+            except Exception:
+                obj = {}
+            return self._json({"lang": lang, "strings": obj})
+        if path == "/api/backup":
+            tasks, events = backup.check_all(str(DATA))
+            for ev in events:
+                alerts.notify(CFG.get("alert_cfg") or {}, ev)
+            return self._json({"tasks": tasks})
+        if path.startswith("/api/"):
+            return self._json({"error": "not found"}, code=404)
         return self._index()
 
     def do_POST(self):
-        return self.send_error(405)
+        raw_path, _, _qs = self.path.partition("?")
+        path, _ = self._strip_gateway_prefix(raw_path)
+        if not path.startswith("/api/"):
+            return self.send_error(404)
+        if not self._check_host():
+            return self._json({"error": "forbidden host"}, code=403)
+        if not self._authorized():
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="NAS Care"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if not self._check_csrf():
+            return self._json({"error": "bad csrf"}, code=403)
+        body = self._read_json()
+        if body is None or not isinstance(body, dict):
+            return self._json({"error": "bad json"}, code=400)
+        if path == "/api/backup/tasks":
+            task, err = backup.register_task(
+                str(DATA), str(body.get("name") or ""),
+                str(body.get("target") or ""),
+                body.get("interval_hours", 24),
+                body.get("drill_interval_days", 90))
+            if err:
+                return self._json({"error": err}, code=400)
+            return self._json({"ok": True, "task": task})
+        if path == "/api/backup/report":
+            task, err = backup.report(
+                str(DATA), str(body.get("name") or ""),
+                str(body.get("status") or ""),
+                str(body.get("note") or ""),
+                bool(body.get("verified")))
+            if err:
+                return self._json({"error": err}, code=400)
+            return self._json({"ok": True, "task": task})
+        if path == "/api/backup/drill":
+            task, err = backup.drill(str(DATA), str(body.get("name") or ""))
+            if err:
+                return self._json({"error": err}, code=400)
+            return self._json({"ok": True, "task": task})
+        if path == "/api/alert/test":
+            results = alerts.notify(
+                CFG.get("alert_cfg") or {},
+                {"kind": "test", "task": "-",
+                 "detail": "手动测试告警通道"})
+            return self._json({"ok": True, "results": results})
+        return self._json({"error": "not found"}, code=404)
 
     def do_HEAD(self):
         self._head = True
@@ -987,6 +1093,28 @@ class Handler(SimpleHTTPRequestHandler):
             return self.do_GET()
         finally:
             self._head = False
+
+
+def backup_summary():
+    """轻量备份摘要（只读任务文件，不做文件新鲜度 walk，供快照 meta 用）。"""
+    now = int(time.time())
+    if (now - STATE.get("backup_summary_ts", 0) < 30
+            and STATE.get("backup_summary")):
+        return STATE["backup_summary"]
+    try:
+        tasks = backup.load_tasks(str(DATA))
+        states = [backup.compute_status(t, now) for t in tasks]
+        summary = {
+            "total": len(tasks),
+            "bad": sum(1 for s in states
+                       if s["state"] in ("failed", "expired")),
+            "drill_due": sum(1 for s in states if s["drill_due"]),
+        }
+    except Exception:
+        summary = {"total": 0, "bad": 0, "drill_due": 0}
+    STATE["backup_summary"] = summary
+    STATE["backup_summary_ts"] = now
+    return summary
 
 
 def one_shot():
@@ -1034,6 +1162,7 @@ else:
 
         def __init__(self, sock_path, handler):
             self.sock_path = sock_path
+            self.is_unix_socket = True  # Handler 据此跳过 Host 白名单（走网关）
             parent = os.path.dirname(os.path.abspath(sock_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
@@ -1056,20 +1185,68 @@ else:
             return req, ("127.0.0.1", 0)
 
 
+def ensure_auth(cli_auth):
+    """确定本次运行的认证凭证。优先级：--auth > NASCARE_AUTH > 自动生成。
+
+    自动生成时 Token 存进 data/auth_token（0600），重启复用；
+    首次生成打印一次到 stdout，操作员须记下来（Jupyter 式做法）。
+    返回 "user:pass" 字符串。
+    """
+    auth = cli_auth or os.environ.get("NASCARE_AUTH", "").strip()
+    if auth and ":" in auth:
+        return auth
+    token_file = DATA / "auth_token"
+    try:
+        saved = token_file.read_text(encoding="utf-8").strip()
+        if saved and ":" in saved:
+            return saved
+    except OSError:
+        pass
+    user = "admin"
+    token = secrets.token_urlsafe(18)
+    auth = "%s:%s" % (user, token)
+    try:
+        token_file.write_text(auth, encoding="utf-8")
+        os.chmod(token_file, 0o600)
+    except OSError:
+        pass
+    print("NAS Care: 未提供 --auth，已自动生成登录密码（只打印一次）：", flush=True)
+    print("  用户名: %s" % user, flush=True)
+    print("  密  码: %s" % token, flush=True)
+    print("  Token 已存 %s（0600），重启复用；改密码用 --auth user:pass" % token_file, flush=True)
+    return auth
+
+
 def main():
     global RUNNER
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(prog="nas-care")
     ap.add_argument("--mode", default="local", choices=["local", "ssh"])
     ap.add_argument("--remote", default=os.environ.get("NASDASH_REMOTE", ""),
                     help="ssh 模式的远程执行命令模板，用 {cmd} 占位，例如 "
                          "'ssh -o BatchMode=yes root@nas.local {cmd}'")
     ap.add_argument("--port", type=int, default=8066, help="TCP 端口；给 0 表示不监听 TCP")
-    ap.add_argument("--bind", default="127.0.0.1",
-                    help="监听地址，默认只给本机反代用；容器内或要局域网直连改 0.0.0.0")
+    ap.add_argument("--bind", default="0.0.0.0",
+                    help="监听地址，默认局域网（0.0.0.0）+ 强制密码；只给本机反代用改 127.0.0.1")
     ap.add_argument("--sock", default=None,
                     help="额外监听 Unix Domain Socket（飞牛统一网关用，如 $TRIM_APPDEST/app.sock）")
-    ap.add_argument("--auth", default=None, help="HTTP Basic 认证，格式 user:pass；不给则不认证")
-    ap.add_argument("--redact", action="store_true", help="隐藏序列号等敏感字段")
+    ap.add_argument("--auth", default=None,
+                    help="HTTP Basic 认证，格式 user:pass；不给则首次启动自动生成随机 Token（打印一次并存 data/auth_token）；也可用环境变量 NASCARE_AUTH")
+    ap.add_argument("--allowed-hosts", default="",
+                    help="Host 白名单补充，逗号分隔（如 nas.local,192.168.1.10）")
+    ap.add_argument("--drop-user", default=None,
+                    help="绑定端口后降权到该用户运行（需 root 启动；SMART/docker 模块需对应组权限，否则为空）")
+    ap.add_argument("--redact", action="store_true",
+                    help="已默认开启：隐藏硬盘序列号（保留参数做兼容）")
+    ap.add_argument("--no-redact", action="store_true", help="关闭序列号隐藏（不推荐）")
+    ap.add_argument("--webhook-url", action="append", default=[],
+                    help="告警 Webhook 地址，可重复（企业微信/飞书/钉钉/Bark/ntfy）；也可用 NASCARE_WEBHOOK_URL")
+    ap.add_argument("--smtp-host", default=os.environ.get("NASCARE_SMTP_HOST", ""))
+    ap.add_argument("--smtp-port", type=int,
+                    default=int(os.environ.get("NASCARE_SMTP_PORT") or 587))
+    ap.add_argument("--smtp-user", default=os.environ.get("NASCARE_SMTP_USER", ""))
+    ap.add_argument("--smtp-pass", default=os.environ.get("NASCARE_SMTP_PASS", ""))
+    ap.add_argument("--smtp-from", default=os.environ.get("NASCARE_SMTP_FROM", ""))
+    ap.add_argument("--smtp-to", default=os.environ.get("NASCARE_SMTP_TO", ""))
     ap.add_argument("--interval", type=int, default=30, help="采样间隔秒")
     ap.add_argument("--no-sample", action="store_true", help="只读缓存，不主动采样")
     ap.add_argument("--no-gateway-trust", action="store_true",
@@ -1079,11 +1256,30 @@ def main():
 
     STATE["interval"] = args.interval
     STATE["mode"] = args.mode
-    CFG["auth"] = args.auth
-    CFG["redact"] = args.redact
+    try:
+        from adapters import detect_platform
+        STATE["platform"] = detect_platform()
+    except Exception:
+        STATE["platform"] = "linux"
+    CFG["auth"] = ensure_auth(args.auth)
+    CFG["redact"] = not args.no_redact
     CFG["trust_gateway"] = not args.no_gateway_trust
     CFG["debug"] = args.debug
     CFG["logfile"] = str(DATA / "requests.log")
+    CFG["allowed_hosts"] = [h.strip().lower() for h in
+                            args.allowed_hosts.split(",") if h.strip()]
+    CFG["csrf_token"] = secrets.token_hex(16)
+    alert_cfg = alerts.config_from_env(os.environ)
+    if args.webhook_url:
+        alert_cfg["webhooks"] = list(dict.fromkeys(
+            (alert_cfg.get("webhooks") or []) + args.webhook_url))
+    if args.smtp_host:
+        alert_cfg["smtp"] = {
+            "host": args.smtp_host, "port": args.smtp_port,
+            "user": args.smtp_user, "password": args.smtp_pass,
+            "from": args.smtp_from, "to": args.smtp_to, "tls": True,
+        }
+    CFG["alert_cfg"] = alert_cfg
     if args.mode == "ssh" and not args.remote:
         ap.error("--mode ssh 需要 --remote，例如 --remote 'ssh root@nas.local {cmd}'")
     RUNNER = Runner(args.mode, args.remote)
@@ -1110,8 +1306,20 @@ def main():
     if not listeners:
         ap.error("--port 与 --sock 至少要有一个（--port 0 表示只走 socket）")
 
-    print("NAS Dash  %s   mode=%s interval=%ds auth=%s"
-          % ("  ".join(listeners), args.mode, args.interval, "on" if args.auth else "off"))
+    # 绑定完成后降权（端口已占住，降权不影响监听）
+    if args.drop_user:
+        try:
+            pw = pwd.getpwnam(args.drop_user)
+            os.setgroups([])
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+            print("NAS Care: 已降权到用户 %s" % args.drop_user, flush=True)
+        except Exception as e:
+            print("NAS Care: 降权失败（%s），继续以当前用户运行" % e)
+
+    print("%s v%s  %s   mode=%s interval=%ds auth=on platform=%s"
+          % (PRODUCT, VERSION, "  ".join(listeners), args.mode,
+             args.interval, STATE["platform"]), flush=True)
     try:
         while True:
             time.sleep(3600)

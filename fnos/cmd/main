@@ -1,23 +1,23 @@
 #!/bin/bash
-# NAS 状态面板（nasdash）生命周期脚本
+# NAS Care（nas-care）生命周期脚本
 # TRIM_APPDEST = 程序目录  TRIM_PKGVAR = 运行时数据（升级保留）
 
 APP_DIR="${TRIM_APPDEST}"
-VAR_DIR="${TRIM_PKGVAR:-/var/apps/nasdash/var}"
-ETC_DIR="${TRIM_APPETC:-/var/apps/nasdash/etc}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/nas-care/var}"
+ETC_DIR="${TRIM_APPETC:-/var/apps/nas-care/etc}"
 DATA_DIR="$VAR_DIR/data"
-LOG="$VAR_DIR/nasdash.log"
-PIDFILE="$VAR_DIR/nasdash.pid"
-ENVFILE="$ETC_DIR/nasdash.env"
+LOG="$VAR_DIR/nas-care.log"
+PIDFILE="$VAR_DIR/nas-care.pid"
+ENVFILE="$ETC_DIR/nas-care.env"
 
 mkdir -p "$VAR_DIR" "$DATA_DIR" "$ETC_DIR" 2>/dev/null
 
-# 默认参数；可在 /var/apps/nasdash/etc/nasdash.env 覆盖
+# 默认参数；可在 /var/apps/nas-care/etc/nas-care.env 覆盖
 #   NASDASH_PORT / NASDASH_BIND / NASDASH_SOCK / NASDASH_AUTH / NASDASH_INTERVAL / NASDASH_DEBUG
 NASDASH_PORT="8066"          # 0 = 只走 socket，不监听 TCP
-NASDASH_BIND="127.0.0.1"     # 默认只给本机反代用；要局域网直连改 0.0.0.0
+NASDASH_BIND="0.0.0.0"     # 默认局域网监听 + 强制密码；只给本机反代用改 127.0.0.1
 NASDASH_SOCK="${APP_DIR}/app.sock"   # 飞牛统一网关入口（/app/nasdash/），置空则关闭
-NASDASH_AUTH=""              # 空 = 不认证；要密码就写 user:pass
+NASDASH_AUTH=""              # 空 = 首次启动自动生成随机密码（打在日志里）；要指定就写 user:pass
 NASDASH_INTERVAL="5"
 NASDASH_DEBUG="0"            # 1 = 把 HTTP 请求写进 var/data/requests.log（排查网关/反代用）
 [ -f "$ENVFILE" ] && . "$ENVFILE"
@@ -34,7 +34,7 @@ running() {
 do_start() {
     running && return 0
     if [ -z "$PY" ]; then
-        echo "[$(date '+%F %T')] 未找到 python3，无法启动 nasdash" >> "$LOG"
+        echo "[$(date '+%F %T')] 未找到 python3，无法启动 nas-care" >> "$LOG"
         return 5
     fi
     cd "$APP_DIR" || return 1
@@ -50,7 +50,7 @@ do_start() {
     echo $! > "$PIDFILE"
     sleep 1.5
     if running; then
-        echo "[$(date '+%F %T')] started pid=$(cat "$PIDFILE") port=$NASDASH_PORT sock=$NASDASH_SOCK auth=${NASDASH_AUTH:-off}" >> "$LOG"
+        echo "[$(date '+%F %T')] started pid=$(cat "$PIDFILE") port=$NASDASH_PORT sock=$NASDASH_SOCK auth=${NASDASH_AUTH:-auto}" >> "$LOG"
         return 0
     fi
     echo "[$(date '+%F %T')] 启动失败，见上方日志" >> "$LOG"
