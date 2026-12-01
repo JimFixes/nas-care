@@ -46,10 +46,13 @@ from pathlib import Path
 
 import alerts
 import backup
-from adapters.linux import (CG_SHELL_SCRIPT, IO_SCRIPT, PHYS_IF,
-                            SAMPLE_SCRIPT, SMART_SCRIPT)
+import health
+import ops
+from adapters.linux import (ARP_SCRIPT, CG_SHELL_SCRIPT, INODE_SCRIPT,
+                            IO_SCRIPT, PHYS_IF, RECLAIM_SCRIPT,
+                            SAMPLE_SCRIPT, SECURITY_SCRIPT, SMART_SCRIPT)
 
-VERSION = "0.1.0"
+VERSION = "0.3.0"
 PRODUCT = "NAS Care"
 
 HERE = Path(__file__).resolve().parent
@@ -753,6 +756,109 @@ STATE = {
 }
 
 
+# ---------------------------------------------------------------- 登录节流（v0.2.0）
+# Claude 的 Throttle 骨架：Lock 保证原子；IPv6 按 /64 聚合、还原
+# IPv4-mapped、剥离 zone-id；有界 dict + 惰性清理；滑动窗口 5 分钟 5 次；
+# 渐进退避 60 秒 → 5 分钟 → 15 分钟，上限 1 小时；只统计“提供了凭据且错误”
+# 的请求（无 Authorization 头的首次 401 不计数）；同一 IP 相同错误凭据去重。
+class Throttle:
+    WINDOW = 300            # 滑动窗口：5 分钟
+    MAX_FAILS = 5           # 窗口内失败 5 次触发锁定
+    BACKOFF = (60, 300, 900, 3600)  # 第 1/2/3/4+ 次锁定秒数
+    MAX_KEYS = 4096         # 有界：超限淘汰最旧的未锁定条目
+    IDLE_RESET = 3600       # 1 小时无活动，锁定级数清零
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = {}
+
+    @staticmethod
+    def key_for(ip):
+        """IP 规范化：剥 zone-id；IPv4-mapped 还原成 IPv4；IPv6 按 /64 聚合。"""
+        ip = (ip or "").split("%")[0].strip()
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return ip or "?"
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        if isinstance(addr, ipaddress.IPv6Address):
+            return str(ipaddress.ip_network(str(addr) + "/64",
+                                            strict=False).network_address) + "/64"
+        return str(addr)
+
+    def _prune_locked(self, now_m):
+        if len(self._entries) <= self.MAX_KEYS:
+            return
+        # 先删过期/未锁定的，再删最旧的
+        expired = [k for k, e in self._entries.items()
+                   if now_m > e["locked_until"]
+                   and now_m - (e["fails"][-1] if e["fails"] else 0) > self.WINDOW]
+        for k in expired:
+            del self._entries[k]
+        while len(self._entries) > self.MAX_KEYS:
+            oldest = min(self._entries,
+                         key=lambda k: self._entries[k]["fails"][0]
+                         if self._entries[k]["fails"] else 0)
+            del self._entries[oldest]
+
+    def is_locked(self, ip):
+        """返回 (是否锁定, 剩余秒数)。锁定期间不校验密码，直接 429。"""
+        key = self.key_for(ip)
+        now_m = time.monotonic()
+        with self._lock:
+            e = self._entries.get(key)
+            if not e:
+                return False, 0
+            if now_m < e["locked_until"]:
+                return True, int(e["locked_until"] - now_m) + 1
+            return False, 0
+
+    def record_fail(self, ip, cred_hash):
+        """记一次失败（提供了凭据且错误）。同一错误凭据在窗口内只计一次。"""
+        key = self.key_for(ip)
+        now_m = time.monotonic()
+        with self._lock:
+            e = self._entries.setdefault(
+                key, {"fails": [], "creds": set(), "locks": 0,
+                      "locked_until": 0.0, "last": now_m})
+            if now_m - e["last"] > self.IDLE_RESET:
+                e["locks"] = 0
+                e["fails"] = []
+                e["creds"] = set()
+            e["last"] = now_m
+            if now_m < e["locked_until"]:
+                return  # 锁定期间的失败不再计数
+            if cred_hash in e["creds"]:
+                return  # 同一错误凭据去重（浏览器缓存旧密码反复重放时不误伤）
+            e["creds"].add(cred_hash)
+            e["fails"].append(now_m)
+            e["fails"] = [t for t in e["fails"] if now_m - t <= self.WINDOW]
+            if len(e["fails"]) >= self.MAX_FAILS:
+                e["locks"] += 1
+                secs = self.BACKOFF[min(e["locks"] - 1, len(self.BACKOFF) - 1)]
+                e["locked_until"] = now_m + secs
+                e["fails"] = []
+                e["creds"] = set()
+                print("[auth-fail] ip=%s locked for %ds (level %d)"
+                      % (key, secs, e["locks"]), file=sys.stderr, flush=True)
+            self._prune_locked(now_m)
+
+    def record_success(self, ip):
+        key = self.key_for(ip)
+        with self._lock:
+            self._entries.pop(key, None)
+
+
+THROTTLE = Throttle()
+
+# 并发上限：防 Slowloris 耗尽线程（超限直接 503）。
+CONN_SEM = threading.BoundedSemaphore(50)
+
+# v0.2.0 新接口的 TTL 缓存（single-flight：同一 key 同时只算一次）。
+CACHE = health.TTLCache()
+
+
 def sampler(runner):
     while True:
         if STATE["polling"]:
@@ -859,6 +965,17 @@ class Handler(SimpleHTTPRequestHandler):
             return path, path + "/"
         return rest, None
 
+    def setup(self):
+        super().setup()
+        # socket 读超时 10 秒：防 Slowloris 占着连接不发数据耗尽线程
+        try:
+            self.request.settimeout(10)
+        except Exception:
+            pass
+
+    def _client_ip(self):
+        return (self.client_address or ("",))[0]
+
     def _authorized(self):
         # 认证是强制的：CFG["auth"] 一定有值（main 里没给就自动生成）。
         # 没配好就直接拒绝，绝不无认证放行。
@@ -867,18 +984,37 @@ class Handler(SimpleHTTPRequestHandler):
         # 飞牛统一网关已校验飞牛登录态并注入 X-Trim-Userid，此时不再要 Basic 密码。
         # 仅信任回环来源（网关在本机），公网反代侧会清空 X-Trim-* 头，防止伪造绕过。
         if CFG.get("trust_gateway") and self.headers.get("X-Trim-Userid"):
-            ip = (self.client_address or ("",))[0]
+            ip = self._client_ip()
             if ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
                 return True
         import base64 as _b64
         hdr = self.headers.get("Authorization", "")
+        if not hdr:
+            return False  # 无凭据的首次 401 不计入节流
+        if len(hdr) > 1024:
+            # 超长 Authorization 头：直接按失败处理（不解码，避免内存攻击）
+            THROTTLE.record_fail(self._client_ip(), "oversize")
+            return False
         if not hdr.startswith("Basic "):
+            THROTTLE.record_fail(self._client_ip(), "nonsense")
             return False
         try:
             pair = _b64.b64decode(hdr[6:]).decode("utf-8", "replace")
         except Exception:
+            THROTTLE.record_fail(self._client_ip(), "bad64")
             return False
-        return hmac.compare_digest(pair, CFG["auth"])
+        ok = hmac.compare_digest(pair, CFG["auth"])
+        if ok:
+            THROTTLE.record_success(self._client_ip())
+        else:
+            # 只统计“提供了凭据且错误”；同一错误凭据在窗口内只计一次
+            import hashlib as _hl
+            cred_hash = _hl.sha256(hdr[6:].encode("ascii", "ignore")).hexdigest()[:16]
+            THROTTLE.record_fail(self._client_ip(), cred_hash)
+            user = pair.split(":", 1)[0][:32]
+            print("[auth-fail] ip=%s user=%s" % (self._client_ip(), user),
+                  file=sys.stderr, flush=True)
+        return ok
 
     def _check_host(self):
         """Host 白名单（只对 TCP 连接生效，Unix Socket 走网关的不查）。
@@ -922,6 +1058,72 @@ class Handler(SimpleHTTPRequestHandler):
         return bool(CFG.get("csrf_token")) and hmac.compare_digest(
             token, CFG["csrf_token"])
 
+    # ---------------------------------------------------------------- v0.3.0 操作层（D1）
+    def _ops_settings(self):
+        return ops.load_settings(str(DATA))
+
+    def _check_op_csrf(self):
+        """操作接口（/api/op/*）的严格校验：POST + JSON + X-CSRF-Token。
+
+        Content-Type 必须是 application/json；token 头接受 X-CSRF-Token
+        （新）或 X-NasCare-CSRF（旧前端兼容）；Origin 必须同源。
+        """
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+        if ctype != "application/json":
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            from urllib.parse import urlparse
+            o_host = (urlparse(origin).hostname or "").lower()
+            h_host = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+            if o_host and o_host != h_host:
+                return False
+        token = (self.headers.get("X-CSRF-Token") or
+                 self.headers.get("X-NasCare-CSRF") or "")
+        return bool(CFG.get("csrf_token")) and hmac.compare_digest(
+            token, CFG["csrf_token"])
+
+    def _op_gate(self, category):
+        """操作守门：总开关 + 某类独立开关都开着才放行。返回错误信息或 ""。"""
+        st = self._ops_settings()
+        if not st.get("operations_enabled"):
+            return "操作总开关未开启（设置 → 允许操作）"
+        if category and not (st.get("categories") or {}).get(category):
+            return "该类操作未开启：%s" % category
+        return ""
+
+    def _local_only(self):
+        """v0.3.0 的文件/进程/清理/部署/更新只在 local 模式提供
+        （fnOS 上就是本机运行；ssh 模式不提供，避免远程命令拼接）。"""
+        if getattr(RUNNER, "mode", "local") != "local":
+            return "仅 local 模式支持（请在 NAS 本机运行）"
+        return ""
+
+    def _re_auth(self, body):
+        """重新输入登录密码（开启操作总开关时用）：只比对密码部分。"""
+        auth = CFG.get("auth") or ""
+        if ":" not in auth:
+            return False
+        want = auth.split(":", 1)[1]
+        got = body.get("password")
+        return isinstance(got, str) and bool(got) and hmac.compare_digest(
+            got, want)
+
+    def _check_throttle(self):
+        """登录节流：锁定期内直接 429（不校验密码），带 Retry-After。"""
+        locked, retry = THROTTLE.is_locked(self._client_ip())
+        if not locked:
+            return True
+        self.send_response(429)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Retry-After", str(retry))
+        self.send_header("Content-Length",
+                         str(len(b'{"error":"too many attempts"}')))
+        self.end_headers()
+        if not getattr(self, "_head", False):
+            self.wfile.write(b'{"error":"too many attempts"}')
+        return False
+
     def _read_json(self):
         try:
             ln = int(self.headers.get("Content-Length") or 0)
@@ -942,6 +1144,13 @@ class Handler(SimpleHTTPRequestHandler):
         if etag:
             self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
+        # CSP（v0.3.0 收紧，D1）：JSON 接口不允许任何外联与 framing。
+        # 首页 index.html 是单文件 inline JS，仍须 'unsafe-inline'（见 _index），
+        # 严格 CSP 只对 JSON 接口生效；工具箱输出一律 textContent。
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'self'; "
+                         "connect-src 'self'; object-src 'none'; "
+                         "base-uri 'none'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if not getattr(self, "_head", False):
@@ -956,6 +1165,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        # CSP：页面是单文件 inline JS/CSS，须放行 'unsafe-inline'；
+        # frame-ancestors 'self'：允许被飞牛桌面（同源 /app/<appname>/）iframe 嵌入
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                         "style-src 'self' 'unsafe-inline'; frame-ancestors 'self'")
         # 允许被飞牛桌面（同源 /app/<appname>/）以 iframe 嵌入；其它站点仍禁止
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -965,6 +1179,15 @@ class Handler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
+        # 并发上限：超限直接 503，不让请求线程无限制增长
+        if not CONN_SEM.acquire(blocking=False):
+            return self._json({"error": "busy"}, code=503)
+        try:
+            return self._handle_get()
+        finally:
+            CONN_SEM.release()
+
+    def _handle_get(self):
         raw_path, _, qs = self.path.partition("?")
         path, redirect = self._strip_gateway_prefix(raw_path)
         if redirect:
@@ -978,6 +1201,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(404)
         if not self._check_host():
             return self._json({"error": "forbidden host"}, code=403)
+        if not self._check_throttle():
+            return
         if not self._authorized():
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="NAS Care"')
@@ -1034,24 +1259,206 @@ class Handler(SimpleHTTPRequestHandler):
             for ev in events:
                 alerts.notify(CFG.get("alert_cfg") or {}, ev)
             return self._json({"tasks": tasks})
+        if path == "/api/checkup":
+            # 体检：只用已有快照 + 备份状态；inode 60 秒缓存，不进常规快照
+            def _compute():
+                snap = STATE.get("snapshot") or {}
+                try:
+                    tasks = backup.load_tasks(str(DATA))
+                    now = int(time.time())
+                    states = [backup.compute_status(t, now) for t in tasks]
+                except Exception:
+                    states = []
+                inode = _collect_inode()
+                return health.compute_checkup(snap, states, inode)
+            try:
+                value, at, stale = CACHE.get("checkup", 60, _compute)
+            except Exception as e:
+                return self._json({"error": "checkup failed: %s" % str(e)[:120]}, code=503)
+            if isinstance(value, dict) and "error" in value and "score" not in value:
+                return self._json({"error": value["error"]}, code=503)
+            value = dict(value)
+            value["stale"] = stale
+            return self._json(value)
+        if path == "/api/security":
+            # 安全基线：5 分钟缓存 + single-flight；只读，不改任何配置
+            def _compute():
+                sec = split_sections(RUNNER.run(SECURITY_SCRIPT))
+                return health.build_security(sec, STATE.get("platform", "linux"))
+            try:
+                value, at, stale = CACHE.get("security", 300, _compute)
+            except Exception as e:
+                return self._json({"error": "security check failed: %s" % str(e)[:120]}, code=503)
+            if isinstance(value, dict) and "error" in value and "items" not in value:
+                return self._json({"error": value["error"]}, code=503)
+            value = dict(value)
+            value["stale"] = stale
+            return self._json(value)
+        if path == "/api/reclaimable":
+            # 可回收空间：30 分钟缓存；只展示建议命令，不删任何东西
+            def _compute():
+                sec = split_sections(RUNNER.run(RECLAIM_SCRIPT))
+                return health.parse_reclaim(sec)
+            try:
+                value, at, stale = CACHE.get("reclaimable", 1800, _compute)
+            except Exception as e:
+                return self._json({"error": "reclaim scan failed: %s" % str(e)[:120]}, code=503)
+            if isinstance(value, dict) and "error" in value and "items" not in value:
+                return self._json({"error": value["error"]}, code=503)
+            value = dict(value)
+            value["stale"] = stale
+            return self._json(value)
+        if path == "/api/netdiag/targets":
+            # 诊断目标白名单：网关（实测）+ 预设 DNS；前端下拉框只从这里取
+            def _compute():
+                sec = split_sections(RUNNER.run(ARP_SCRIPT))
+                gw = health.default_gateway(sec.get("GATEWAY", []))
+                return {"gateway": gw, "presets": list(health.ND_PRESETS)}
+            value, at, stale = CACHE.get("targets", 300, _compute)
+            return self._json(value)
+        if path == "/api/netdiag/arp":
+            # 邻居表：60 秒缓存；MAC 末三组掩码，不主动扫描
+            def _compute():
+                sec = split_sections(RUNNER.run(ARP_SCRIPT))
+                rows = health.parse_arp(sec.get("ARP", []))
+                if not rows:
+                    rows = health.parse_proc_net_arp(sec.get("ARP2", []))
+                return {"neighbors": rows}
+            value, at, stale = CACHE.get("arp", 60, _compute)
+            return self._json(value)
+        if path.startswith("/api/netdiag/job/"):
+            job_id = path.rsplit("/", 1)[-1]
+            with ND_LOCK:
+                job = ND_JOBS.get(job_id)
+                job = dict(job) if job else None
+            if not job:
+                return self._json({"error": "job not found"}, code=404)
+            return self._json(job)
+        # ---- v0.3.0：健康检查（更新子进程轮询用） ----
+        if path == "/api/health":
+            st = self._ops_settings()
+            return self._json({"ok": True, "version": VERSION,
+                               "ops_enabled": bool(
+                                   st.get("operations_enabled")),
+                               "now": int(time.time())})
+        # ---- v0.3.0：只读接口 /api/ro/* ----
+        if path == "/api/ro/settings":
+            st = self._ops_settings()
+            return self._json({
+                "operations_enabled": bool(st.get("operations_enabled")),
+                "categories": st.get("categories") or {},
+                "rename_roots": st.get("rename_roots") or [],
+                "scan_roots": st.get("scan_roots") or [],
+                "scan_candidates": ops._scan_root_candidates(),
+                "weather_city": st.get("weather_city") or "",
+                "auto_update_check": bool(st.get("auto_update_check")),
+                "apps_base": st.get("apps_base") or "",
+                "openssl_available": ops.openssl_available(),
+                "version": VERSION,
+            })
+        if path == "/api/ro/files/stats":
+            cached = ops.scan_cache_load(str(DATA))
+            st = self._ops_settings()
+            return self._json({"cached": cached,
+                               "roots": st.get("scan_roots") or [],
+                               "candidates": ops._scan_root_candidates()})
+        if path.startswith("/api/ro/files/scan/"):
+            job_id = path.rsplit("/", 1)[-1]
+            prog = ops.scan_progress(job_id)
+            if not prog:
+                return self._json({"error": "job not found"}, code=404)
+            return self._json(prog)
+        if path.startswith("/api/ro/job/"):
+            job_id = path.rsplit("/", 1)[-1]
+            job = ops.get_job(job_id)
+            if not job:
+                return self._json({"error": "job not found"}, code=404)
+            return self._json(job)
+        if path == "/api/ro/procs":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            return self._json(ops.read_procs())
+        if path == "/api/ro/weather":
+            st = self._ops_settings()
+            city = st.get("weather_city") or ""
+            if not city:
+                return self._json({"city": "", "data": None,
+                                   "error": "尚未设置城市"})
+            data, err = ops.get_weather(str(DATA), city)
+            if err:
+                return self._json({"city": city, "data": None, "error": err})
+            return self._json({"city": city, "data": data, "error": ""})
+        if path == "/api/ro/apps":
+            return self._json({"catalog": ops.catalog_public(),
+                               "deployed": ops.list_deployed(),
+                               "apps_base": self._ops_settings().get(
+                                   "apps_base") or ""})
+        if path == "/api/ro/cleanup/last":
+            try:
+                last = json.loads(
+                    (DATA / "last-cleanup.json").read_text(encoding="utf-8"))
+            except Exception:
+                last = None
+            return self._json({"last": last})
+        if path == "/api/ro/cleanup/items":
+            # 清理项白名单元数据（id/风险/默认勾选/说明），前端只作展示，
+            # 执行时服务端仍以白名单为准、绝不信任前端传来的 id 以外信息
+            return self._json({"items": [
+                {"id": iid, "risk": meta["risk"],
+                 "default": meta["default"], "label": meta["label"],
+                 "desc": meta["desc"]}
+                for iid, meta in ops.CLEANUP_ITEMS.items()]})
+        if path.startswith("/api/ro/rename/export/"):
+            plan_id = path.rsplit("/", 1)[-1]
+            data, err = ops.rename_export_json(plan_id)
+            if err:
+                return self._json({"error": err}, code=404)
+            return self._json(data)
+        if path == "/api/ro/update/state":
+            st = ops.update_state_read(str(DATA))
+            return self._json({"state": st,
+                               "openssl_available": ops.openssl_available(),
+                               "version": VERSION})
+        if path == "/api/ro/update/check":
+            def _compute():
+                info, err = ops.check_update(VERSION)
+                if err:
+                    return {"error": err}
+                return info
+            value, at, stale = CACHE.get("update_check", 300, _compute)
+            return self._json(value)
         if path.startswith("/api/"):
             return self._json({"error": "not found"}, code=404)
         return self._index()
 
     def do_POST(self):
+        if not CONN_SEM.acquire(blocking=False):
+            return self._json({"error": "busy"}, code=503)
+        try:
+            return self._handle_post()
+        finally:
+            CONN_SEM.release()
+
+    def _handle_post(self):
         raw_path, _, _qs = self.path.partition("?")
         path, _ = self._strip_gateway_prefix(raw_path)
         if not path.startswith("/api/"):
             return self.send_error(404)
         if not self._check_host():
             return self._json({"error": "forbidden host"}, code=403)
+        if not self._check_throttle():
+            return
         if not self._authorized():
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="NAS Care"')
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if not self._check_csrf():
+        if path.startswith("/api/op/"):
+            if not self._check_op_csrf():
+                return self._json({"error": "bad csrf"}, code=403)
+        elif not self._check_csrf():
             return self._json({"error": "bad csrf"}, code=403)
         body = self._read_json()
         if body is None or not isinstance(body, dict):
@@ -1085,7 +1492,276 @@ class Handler(SimpleHTTPRequestHandler):
                 {"kind": "test", "task": "-",
                  "detail": "手动测试告警通道"})
             return self._json({"ok": True, "results": results})
+        if path == "/api/netdiag/run":
+            # 网络诊断是“有副作用的操作”（发包、耗流量），必须 POST + CSRF，
+            # 且只接受白名单目标；返回 202 + job id，结果用 GET /api/netdiag/job/<id> 取
+            job, err, code = nd_start_job(body)
+            if err:
+                return self._json({"error": err}, code=code)
+            return self._json({"job_id": job["id"], "status": "running"}, code=202)
+        # ---- v0.3.0：操作接口 /api/op/* ----
+        if path == "/api/op/settings":
+            st = self._ops_settings()
+            changed = False
+            if "operations_enabled" in body:
+                want = bool(body.get("operations_enabled"))
+                if want and not st.get("operations_enabled"):
+                    if not self._re_auth(body):
+                        return self._json(
+                            {"error": "开启操作总开关须重新输入登录密码"},
+                            code=403)
+                    st["operations_enabled"] = True
+                    changed = True
+                    ops.audit(str(DATA), "ops.enable", {},
+                              self._client_ip())
+                elif not want and st.get("operations_enabled"):
+                    st["operations_enabled"] = False
+                    changed = True
+                    ops.audit(str(DATA), "ops.disable", {},
+                              self._client_ip())
+            rest = {k: v for k, v in body.items()
+                    if k in ("categories", "rename_roots", "scan_roots",
+                             "weather_city", "auto_update_check", "apps_base")}
+            if rest:
+                if not st.get("operations_enabled"):
+                    return self._json(
+                        {"error": "请先开启操作总开关"}, code=403)
+                err = self._apply_op_settings(st, rest)
+                if err:
+                    return self._json({"error": err}, code=400)
+                changed = True
+            if changed:
+                ops.save_settings(str(DATA), st)
+                ops.audit(str(DATA), "ops.settings",
+                          {"keys": sorted(rest)}, self._client_ip())
+            return self._json({"ok": True, "settings": {
+                "operations_enabled": bool(st.get("operations_enabled")),
+                "categories": st.get("categories") or {},
+                "rename_roots": st.get("rename_roots") or [],
+                "scan_roots": st.get("scan_roots") or [],
+                "weather_city": st.get("weather_city") or "",
+                "auto_update_check": bool(st.get("auto_update_check")),
+                "apps_base": st.get("apps_base") or "",
+            }})
+        if path == "/api/op/files/scan":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            root = str(body.get("root") or "")
+            job, err = ops.start_scan(str(DATA), root, self._ops_settings())
+            if err:
+                return self._json({"error": err}, code=400)
+            return self._json({"job_id": job["id"], "status": "running"},
+                              code=202)
+        if path == "/api/op/cleanup/preview":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            items = body.get("items")
+            if not isinstance(items, list) or not items or len(items) > 16:
+                return self._json({"error": "items 须为 1–16 个清理项 id"},
+                                  code=400)
+            result, err = ops.cleanup_preview(str(DATA), [str(x) for x in items])
+            if err:
+                return self._json({"error": err}, code=400)
+            return self._json(result)
+        if path == "/api/op/cleanup/run":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            err = self._op_gate("cleanup")
+            if err:
+                return self._json({"error": err}, code=403)
+            plan_id = str(body.get("plan_id") or "")
+            items = body.get("items")
+            if not plan_id or not isinstance(items, list) or not items:
+                return self._json({"error": "缺少 plan_id 或 items"}, code=400)
+            confirmed = bool(body.get("confirmed"))
+            job = ops.new_job("cleanup")
+            threading.Thread(target=ops.cleanup_worker,
+                             args=(job["id"], str(DATA), plan_id,
+                                   [str(x) for x in items], confirmed,
+                                   self._client_ip()),
+                             daemon=True).start()
+            return self._json({"job_id": job["id"], "status": "running"},
+                              code=202)
+        if path == "/api/op/rename/preview":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            root = str(body.get("root") or "")
+            rule = str(body.get("rule") or "")
+            params = body.get("params") or {}
+            if not isinstance(params, dict):
+                return self._json({"error": "params 须为对象"}, code=400)
+            result, err = ops.rename_preview(
+                str(DATA), root, rule, params, self._ops_settings())
+            if err:
+                return self._json({"error": err}, code=400)
+            return self._json(result)
+        if path == "/api/op/rename/run":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            err = self._op_gate("rename")
+            if err:
+                return self._json({"error": err}, code=403)
+            plan_id = str(body.get("plan_id") or "")
+            if not plan_id:
+                return self._json({"error": "缺少 plan_id"}, code=400)
+            result, err = ops.rename_execute(str(DATA), plan_id,
+                                             self._ops_settings(),
+                                             self._client_ip())
+            if err:
+                return self._json({"error": err}, code=400)
+            return self._json(result)
+        if path == "/api/op/rename/undo":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            err = self._op_gate("rename")
+            if err:
+                return self._json({"error": err}, code=403)
+            plan_id = str(body.get("plan_id") or "")
+            if not plan_id:
+                return self._json({"error": "缺少 plan_id"}, code=400)
+            result, err = ops.rename_undo(str(DATA), plan_id,
+                                          self._ops_settings(),
+                                          self._client_ip())
+            if err:
+                return self._json({"error": err}, code=400)
+            return self._json(result)
+        if path == "/api/op/apps/deploy":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            err = self._op_gate("apps")
+            if err:
+                return self._json({"error": err}, code=403)
+            app_id = str(body.get("app_id") or "")
+            try:
+                host_port = int(body.get("host_port"))
+            except (TypeError, ValueError):
+                return self._json({"error": "host_port 必须是整数"}, code=400)
+            st = self._ops_settings()
+            checked, verr = ops.validate_deploy(
+                app_id, host_port, st.get("apps_base") or "")
+            if verr:
+                return self._json({"error": verr}, code=400)
+            if not ops.try_ops_lock():
+                return self._json({"error": "已有部署/清理/更新任务在跑"},
+                                  code=409)
+            # 锁交给 worker 线程持有（线程结束时释放），handler 不再放掉
+            job = ops.new_job("deploy")
+            threading.Thread(target=self._deploy_thread,
+                             args=(job["id"], app_id, host_port,
+                                   st.get("apps_base") or ""),
+                             daemon=True).start()
+            return self._json({"job_id": job["id"], "status": "running"},
+                              code=202)
+        if path == "/api/op/update/download":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            err = self._op_gate("update")
+            if err:
+                return self._json({"error": err}, code=403)
+            if not ops.openssl_available():
+                return self._json({"error": "openssl 不可用，一键更新已关闭，"
+                                            "请按手动安装指引下载安装"},
+                                  code=503)
+            version = str(body.get("version") or "")
+            url = str(body.get("url") or "")
+            if not version or not url:
+                return self._json({"error": "缺少 version 或 url"}, code=400)
+            job = ops.new_job("update-dl")
+            threading.Thread(target=ops.update_download_job,
+                             args=(job["id"], str(DATA), version, url,
+                                   VERSION, self._client_ip()),
+                             daemon=True).start()
+            return self._json({"job_id": job["id"], "status": "running"},
+                              code=202)
+        if path == "/api/op/update/install":
+            err = self._local_only()
+            if err:
+                return self._json({"error": err}, code=503)
+            err = self._op_gate("update")
+            if err:
+                return self._json({"error": err}, code=403)
+            version = str(body.get("version") or "")
+            fpk_path = str(body.get("path") or "")
+            state = ops.update_state_read(str(DATA))
+            if state.get("state") != "verified" or \
+                    state.get("version") != version or \
+                    state.get("path") != fpk_path:
+                return self._json({"error": "该版本尚未校验通过，"
+                                            "请先下载并校验"}, code=400)
+            port = STATE.get("port") or 0
+            if not port:
+                return self._json({"error": "当前未监听 TCP 端口，"
+                                            "无法轮询版本确认"}, code=503)
+            if ops.update_busy(str(DATA)):
+                return self._json({"error": "已有更新任务在跑"}, code=409)
+            ops.spawn_update(str(DATA), fpk_path, version, port,
+                             str(DATA / "auth_token"))
+            ops.audit(str(DATA), "update.install",
+                      {"version": version}, self._client_ip())
+            return self._json({"ok": True, "state": "installing"})
         return self._json({"error": "not found"}, code=404)
+
+    def _deploy_thread(self, job_id, app_id, host_port, data_base):
+        """部署任务线程：持有 handler 传过来的 OPS_LOCK，跑完释放。"""
+        try:
+            ops.deploy_worker(job_id, str(DATA), app_id, host_port, data_base)
+        finally:
+            ops.release_ops_lock()
+
+    def _apply_op_settings(self, st, rest):
+        """校验并应用设置项（除总开关外）。返回错误信息或 ""。"""
+        if "categories" in rest:
+            cats = rest["categories"]
+            if not isinstance(cats, dict):
+                return "categories 须为对象"
+            for k, v in cats.items():
+                if k not in ops.OP_CATEGORIES or not isinstance(v, bool):
+                    return "categories 只接受 apps/cleanup/rename/update 布尔值"
+            st["categories"].update(cats)
+        for key in ("rename_roots", "scan_roots"):
+            if key in rest:
+                roots = rest[key]
+                if not isinstance(roots, list) or len(roots) > 16:
+                    return "%s 最多 16 条" % key
+                clean = []
+                for r in roots:
+                    if not isinstance(r, str):
+                        return "%s 只接受字符串" % key
+                    ok, err = ops.validate_root(r, str(DATA))
+                    if not ok:
+                        return "%s：%s" % (r, err)
+                    clean.append(os.path.realpath(r))
+                st[key] = clean
+        if "weather_city" in rest:
+            city = rest["weather_city"]
+            if not isinstance(city, str):
+                return "weather_city 只接受字符串"
+            city = city.strip()
+            if city and not ops.WEATHER_CITY_RE.match(city):
+                return "城市名不合法（1–40 字符，中英文、空格、.,'-）"
+            st["weather_city"] = city
+        if "auto_update_check" in rest:
+            if not isinstance(rest["auto_update_check"], bool):
+                return "auto_update_check 只接受布尔值"
+            st["auto_update_check"] = rest["auto_update_check"]
+        if "apps_base" in rest:
+            base = rest["apps_base"]
+            if not isinstance(base, str) or not base.startswith("/"):
+                return "apps_base 必须是绝对路径"
+            base = os.path.realpath(base)
+            if not (base.startswith("/vol") or base.startswith("/mnt")
+                    or base.startswith("/media") or base.startswith("/data")):
+                return "apps_base 必须在存储卷下（/vol、/mnt、/media、/data）"
+            st["apps_base"] = base
+        return ""
 
     def do_HEAD(self):
         self._head = True
@@ -1093,6 +1769,187 @@ class Handler(SimpleHTTPRequestHandler):
             return self.do_GET()
         finally:
             self._head = False
+
+
+# ---------------------------------------------------------------- 网络诊断任务（v0.2.0）
+# POST 触发（202 + job id）+ GET 取结果；全局互斥 + 30 秒冷却；
+# 目标只允许白名单（网关 + 预设 DNS），不接受任意用户输入。
+
+ND_LOCK = threading.Lock()
+ND_JOBS = {}
+ND_LAST_RUN = 0.0
+ND_COOLDOWN = 30
+ND_JOB_TTL = 600
+ND_SEQ = [0]
+
+
+def _collect_inode():
+    """体检时采一次 df -i（60 秒缓存）。采不到返回 None（该组标 skip）。"""
+    def _compute():
+        try:
+            sec = split_sections(RUNNER.run(INODE_SCRIPT))
+            return health.parse_inode(sec.get("INODE", []))
+        except Exception:
+            return None
+    value, _at, _stale = CACHE.get("inode", 60, _compute)
+    if isinstance(value, dict) and "error" in value:
+        return None
+    return value
+
+
+def _nd_target_ok(target):
+    """目标白名单：网关（实测）或预设 DNS IP。"""
+    if not isinstance(target, str):
+        return False
+    target = target.strip()
+    if target in health.ND_PRESETS:
+        return True
+    try:
+        value, _at, _st = CACHE.get("targets", 300, lambda: {
+            "gateway": health.default_gateway(
+                split_sections(RUNNER.run(ARP_SCRIPT)).get("GATEWAY", [])),
+            "presets": list(health.ND_PRESETS)})
+        gw = value.get("gateway") if isinstance(value, dict) else None
+        return bool(gw) and target == gw
+    except Exception:
+        return False
+
+
+def _nd_run_diag(argv, script, timeout):
+    """诊断命令：local 走 run_cmd（argv 列表）；ssh 走 Runner（固定脚本，
+    目标已过白名单，shlex.quote 再包一层）。"""
+    if getattr(RUNNER, "mode", "local") == "local":
+        r = health.run_cmd(argv, timeout=timeout)
+        return r["out"] + (("\n" + r["err"]) if r["err"] and r["rc"] else "")
+    return RUNNER.run(script)
+
+
+def _nd_worker(job_id, kind, target, endpoint, mode):
+    """诊断任务线程：跑完把结果写回 ND_JOBS。"""
+    result = {"ok": False, "error": "unknown"}
+    try:
+        if kind == "latency":
+            value, _at, _st = CACHE.get("targets", 300, lambda: {
+                "gateway": health.default_gateway(
+                    split_sections(RUNNER.run(ARP_SCRIPT)).get("GATEWAY", [])),
+                "presets": list(health.ND_PRESETS)})
+            gw = value.get("gateway") if isinstance(value, dict) else None
+            if target == gw:
+                out = _nd_run_diag(["ping", "-c", "4", "-W", "2", target],
+                                   "ping -c 4 -W 2 %s 2>&1" % target, 15)
+                p = health.parse_ping(out)
+                if p["rtt"]:
+                    result = {"ok": True, "kind": "latency", "target": target,
+                              "via": "ping",
+                              "median_ms": p["rtt"]["avg"],
+                              "loss_pct": p["loss_pct"]}
+                else:
+                    # ping 不可用（无 CAP_NET_RAW / 禁 ICMP）时退回 TCP 443：
+                    # 常见网关（OPNsense 等）管理口就在 443，仍能测出延迟
+                    lat = health.tcp_latency(target, 443, attempts=5, timeout=3)
+                    if lat["ok"]:
+                        result = {"ok": True, "kind": "latency",
+                                  "target": target, "via": "tcp/443",
+                                  "median_ms": lat["median_ms"],
+                                  "jitter_ms": lat["jitter_ms"],
+                                  "note": "ping 不可用，改用 TCP 443"}
+                    else:
+                        result = {"ok": False,
+                                  "error": "网关 ping 与 TCP 443 均无响应"}
+            else:
+                lat = health.tcp_latency(target, 443, attempts=5, timeout=3)
+                dns = health.dns_timing(target)
+                if lat["ok"]:
+                    result = {"ok": True, "kind": "latency", "target": target,
+                              "via": "tcp/443", "median_ms": lat["median_ms"],
+                              "jitter_ms": lat["jitter_ms"],
+                              "dns_ms": dns["median_ms"]}
+                else:
+                    result = {"ok": False, "error": "TCP 443 连接失败"}
+        elif kind == "ping":
+            out = _nd_run_diag(["ping", "-c", "4", "-W", "2", target],
+                               "ping -c 4 -W 2 %s 2>&1" % target, 15)
+            p = health.parse_ping(out)
+            if p["transmitted"]:
+                result = {"ok": True, "kind": "ping", "target": target,
+                          "transmitted": p["transmitted"],
+                          "received": p["received"],
+                          "loss_pct": p["loss_pct"], "rtt": p["rtt"]}
+            else:
+                result = {"ok": False, "error": "ping 无输出（命令可能未安装）"}
+        elif kind == "trace":
+            out = _nd_run_diag(
+                ["traceroute", "-n", "-m", "15", "-w", "2", "-q", "1", target],
+                "traceroute -n -m 15 -w 2 -q 1 %s 2>&1 || tracepath -n -m 15 %s 2>&1"
+                % (target, target), 45)
+            hops = health.parse_trace(out)
+            if hops:
+                result = {"ok": True, "kind": "trace", "target": target,
+                          "hops": hops}
+            else:
+                result = {"ok": False,
+                          "error": "路由追踪无输出（traceroute/tracepath 可能未安装）"}
+        elif kind == "speed":
+            if endpoint == "intl" and mode in ("up", "both"):
+                up = health.speed_test_up()
+                down = health.speed_test_down("intl") if mode == "both" else None
+                result = {"ok": up["ok"] or bool(down and down["ok"]),
+                          "kind": "speed", "endpoint": "intl",
+                          "down": down, "up": up}
+            else:
+                down = health.speed_test_down(endpoint)
+                result = dict(down, kind="speed")
+    except Exception as e:  # noqa - 任务线程绝不能炸掉服务
+        result = {"ok": False, "error": str(e)[:200]}
+    with ND_LOCK:
+        job = ND_JOBS.get(job_id)
+        if job:
+            job["status"] = "done" if result.get("ok") else "failed"
+            job["result"] = result
+            job["finished_at"] = int(time.time())
+
+
+def nd_start_job(body):
+    """校验并启动一个诊断任务。返回 (job, error, code)。"""
+    global ND_LAST_RUN
+    kind = str(body.get("kind") or "")
+    if kind not in ("ping", "trace", "latency", "speed"):
+        return None, "kind 只接受 ping/trace/latency/speed", 400
+    target = str(body.get("target") or "").strip()
+    endpoint = str(body.get("endpoint") or "domestic")
+    mode = str(body.get("mode") or "down")
+    if kind in ("ping", "trace", "latency"):
+        if not _nd_target_ok(target):
+            return None, "目标不在白名单（网关或预设 DNS）", 400
+    if kind == "speed":
+        if endpoint not in ("domestic", "intl"):
+            return None, "endpoint 只接受 domestic/intl", 400
+        if mode not in ("down", "up", "both"):
+            return None, "mode 只接受 down/up/both", 400
+        if endpoint == "domestic" and mode != "down":
+            return None, "国内端点只支持下行测速（镜像站不接受上传）", 400
+    now = time.monotonic()
+    with ND_LOCK:
+        # 剪掉过期任务
+        for jid in [k for k, j in ND_JOBS.items()
+                    if now - j.get("created_m", 0) > ND_JOB_TTL]:
+            del ND_JOBS[jid]
+        if any(j["status"] == "running" for j in ND_JOBS.values()):
+            return None, "已有诊断任务在跑", 409
+        if now - ND_LAST_RUN < ND_COOLDOWN:
+            return None, "冷却中，请 %d 秒后再试" % int(ND_COOLDOWN - (now - ND_LAST_RUN)), 429
+        ND_SEQ[0] += 1
+        job_id = "nd%d" % ND_SEQ[0]
+        job = {"id": job_id, "kind": kind, "target": target,
+               "endpoint": endpoint, "mode": mode, "status": "running",
+               "created_at": int(time.time()), "created_m": now,
+               "result": None, "finished_at": None}
+        ND_JOBS[job_id] = job
+        ND_LAST_RUN = now
+    threading.Thread(target=_nd_worker,
+                     args=(job_id, kind, target, endpoint, mode),
+                     daemon=True).start()
+    return job, None, 202
 
 
 def backup_summary():
@@ -1302,9 +2159,20 @@ def main():
         srv = ThreadingHTTPServer((args.bind, args.port), Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         listeners.append("http://%s:%d" % (args.bind, args.port))
+        STATE["port"] = args.port
 
     if not listeners:
         ap.error("--port 与 --sock 至少要有一个（--port 0 表示只走 socket）")
+
+    # v0.3.0：启动时探测 openssl（自动更新验签用）；清 30 天前的重命名日志
+    STATE["openssl_available"] = ops.openssl_available()
+    if not STATE["openssl_available"]:
+        print("NAS Care: 未找到 openssl，一键自动更新已关闭（只给手动安装指引）",
+              flush=True)
+    try:
+        ops.rename_prune_journals(str(DATA))
+    except Exception:
+        pass
 
     # 绑定完成后降权（端口已占住，降权不影响监听）
     if args.drop_user:

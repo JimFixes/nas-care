@@ -41,7 +41,7 @@ cd /opt/nas-care && ./nas-care.sh
 - 升级不覆盖 `data/`（备份任务、自动生成的密码）与 `.env`。
 - 装失败自动回滚；手动回滚：`./scripts/install.sh --rollback`（恢复最近一次备份）。
 - 装到别的目录：`./scripts/install.sh --dir ~/nas-care`。
-- 装指定版本：`./scripts/install.sh --version v0.1.0`。
+- 装指定版本：`./scripts/install.sh --version v0.2.0`。
 
 ## 直接跑（不用安装）
 

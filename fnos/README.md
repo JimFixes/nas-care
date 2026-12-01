@@ -5,7 +5,7 @@
 - 应用名：`nas-care`，显示名「NAS Care」
 - 类型：`native`（不依赖 Docker，只用 NAS 自带的 `python3`）
 - 入口：走飞牛统一网关 `/app/nas-care/`，**不占端口**，外网经 FN Connect 也能打开
-- 产物：`dist/nas-care-0.1.0.fpk`
+- 产物：`dist/nas-care-0.3.0.fpk`
 - 开发者 / 发布者：JimFixes（<https://github.com/JimFixes/nas-care>），fork 自 [jhonlinus/nas-dash](https://github.com/jhonlinus/nas-dash)
 
 ## 安装

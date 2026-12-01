@@ -8,7 +8,7 @@ RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories
 RUN apk add --no-cache smartmontools lm-sensors util-linux e2fsprogs docker-cli
 
 WORKDIR /app
-COPY nasdash.py backup.py alerts.py index.html ./
+COPY nasdash.py backup.py alerts.py health.py ops.py index.html ./
 COPY adapters ./adapters
 COPY i18n ./i18n
 

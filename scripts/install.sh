@@ -2,7 +2,7 @@
 # NAS Care 一键安装脚本（原生部署：直接跑 python3，不用 Docker）。
 #
 # 用法：
-#   ./scripts/install.sh [--dry-run] [--dir /opt/nas-care] [--version v0.1.0]
+#   ./scripts/install.sh [--dry-run] [--dir /opt/nas-care] [--version v0.3.0]
 #   ./scripts/install.sh --rollback [--dir /opt/nas-care]   # 回滚到上一次安装
 #
 # 行为：
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 DIR="/opt/nas-care"
-VERSION="v0.1.0"
+VERSION="v0.3.0"
 DRY=0
 ROLLBACK=0
 REPO="JimFixes/nas-care"

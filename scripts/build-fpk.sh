@@ -13,7 +13,7 @@ VERSION="$(grep -m1 '^VERSION' "$ROOT/nasdash.py" | sed 's/.*"\([0-9.]*\)".*/\1/
 [ -n "$VERSION" ] || { echo "读不到 nasdash.py 里的 VERSION" >&2; exit 1; }
 
 # 需要同步进 FPK 的文件（相对根目录 → server/ 下的相对路径，1:1）
-FILES="nasdash.py backup.py alerts.py index.html
+FILES="nasdash.py backup.py alerts.py health.py ops.py index.html
 adapters/__init__.py adapters/linux.py adapters/fnos.py adapters/synology.py
 i18n/zh.json i18n/en.json"
 

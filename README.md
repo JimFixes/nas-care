@@ -34,10 +34,16 @@
 | 阵列 / 传感器 | mdadm 阵列状态、主板/CPU/硬盘/NVMe 温度 | `/proc/mdstat`、`sensors` |
 | 告警 | swap 吃紧、卷将满、磁盘重分配、温度过高、SMART 未自检等；**每条都写发生了什么、有什么影响、怎么查** | 内置规则，前端排序展示 |
 | 备份健康 | 任务登记、心跳上报、超时标红；三态区分：**已报告成功 / 文件检查通过 / 恢复验证通过**；恢复演练到期提醒 | 备份脚本上报 + 目标目录新鲜度检查 |
+| 一键体检 | 7 组检查 + 健康评分（扣分制，见 [docs/health-check.md](docs/health-check.md)）；顶部环形分数 +「仅看问题」筛选；手动触发 | 已有快照 + 备份状态 + `df -i` |
+| 安全基线 | SSH 生效配置（`sshd -T`）、账号/空密码/密钥、监听端口、防火墙、失败登录聚合、内核错误摘要；只读 | `sshd -T`、`/etc/passwd`、`/proc/net/tcp`、日志 |
+| 网络诊断 | 延迟 / Ping / 路由追踪 / 测速（国内 + 国际分开两项）；POST 触发、白名单目标、30 秒冷却 | 标准库 socket、ping、traceroute、HTTP Range |
+| 可回收空间 | Docker、journald、`/tmp`、旧日志的可回收量 + 建议命令；**只展示，不删任何东西** | `docker system df`、`journalctl`、`find` |
+| 登录节流 | 5 分钟 5 次失败即锁定，渐进退避 60 秒 → 5 分钟 → 15 分钟，上限 1 小时，带 `Retry-After` | 服务端 `Throttle` |
 
 交互方面：
 
-- **布局自由**：拖动模块换位置、循环切换宽度、隐藏，一键恢复默认。
+- **布局自由**：拖动模块换位置、循环切换宽度、隐藏，「＋ 添加卡片」下拉恢复隐藏卡片，一键恢复默认；布局存 `localStorage`（v2 格式，损坏自动备份恢复默认）。
+- **全屏 / 挂墙**：全屏用浏览器 `requestFullscreen()`（iOS 不支持时隐藏按钮），挂墙只显健康分数与告警；两个开关独立。
 - **四套配色**：夜（默认）/ 纸 / 单色 / 玻璃，三档密度；**中英文一键切换**（右上角语言选择）。
 - **刷新间隔 1–60 秒**，存在 `localStorage`；后台标签页自动暂停。
 - **服务端 ETag / 304**：数据没变就不重传，弱网和低端设备省流量省电。
@@ -57,7 +63,7 @@ docker compose up -d
 
 ### 方式二：飞牛 fnOS 应用
 
-1. 下载 `fnos/dist/nas-care-0.1.0.fpk`（见 [Releases](https://github.com/JimFixes/nas-care/releases)）
+1. 下载 `fnos/dist/nas-care-0.3.0.fpk`（见 [Releases](https://github.com/JimFixes/nas-care/releases)）
 2. 飞牛桌面 → 应用中心 → 设置 → 手动安装应用 → 选 `.fpk` 文件
 3. 桌面出现「NAS Care」，点开即用
 
@@ -166,15 +172,41 @@ curl -u admin:你的密码 -X POST http://<NAS-IP>:8066/api/backup/report \
 默认配置是「监听局域网 + 强制密码」，也就是**没密码进不来**。再往外暴露之前，请注意：
 
 - **认证是强制的。** 不给 `--auth` / `NASCARE_AUTH` 时首次启动生成随机 Token，打印一次到日志并存 `data/auth_token`（0600）；重启复用，改密码用 `--auth user:pass`。
-- **只监控、不控制。** 没有任何启停容器、删文件、改配置的接口；写入接口只有备份任务登记、上报、演练打卡与告警测试，且都要认证 + CSRF Token。
+- **只监控、不控制。** 没有任何启停容器、删文件、改配置的接口；写入接口只有备份任务登记、上报、演练打卡与告警测试，且都要认证 + CSRF Token。**（v0.3.0 起新增「受控操作」：见下文「安全模型」。）**
 - **Host 白名单。** 回环、`localhost`、内网 IP、`.local`、本机主机名放行，其余 Host 一律 403（防 DNS rebinding）；Unix Socket 走飞牛网关的不查 Host。
 - **序列号默认隐藏**，只在显式 `--no-redact` 时返回。
 - **不要直接把面板暴露到公网。** 面板会显示容器名、卷容量、硬盘健康等信息；要从外网访问请走反代 + HTTPS，并在反代层再加一层认证。反代示例见 [`deploy/nginx.conf.example`](deploy/nginx.conf.example)，注意两点：
   - 只放行 `GET`/`POST`，且 `POST` 只用于 `/api/backup/*` 与 `/api/alert/test`；
   - 公网入口必须清空 `X-Trim-*` 三个头，否则任何人都能伪造飞牛网关的登录态。
+- **天气数据来源**：天气模块使用 Open-Meteo（https://open-meteo.com/）的数据，CC BY 4.0 署名；只在用户填写城市后才联网，默认关闭。
 - **网关信任（`X-Trim-*`）只接受来自 127.0.0.1 的请求**，所以前面挂反代时必须把这三个头清空。
 
 完整安全说明见 [`SECURITY.md`](SECURITY.md)。
+
+### 安全模型（v0.3.0 受控操作）
+
+v0.3.0 起，面板从「只监控、不控制」扩展为「监控 + 受控操作」：应用部署、系统清理、批量重命名、一键自动更新四个写操作，默认全部关闭，按下面这套模型守门。
+
+**风险等级标签**：
+
+| 等级 | 含义 | 覆盖操作 |
+|---|---|---|
+| 🟢 安全 | 不可逆风险低，可预览、可撤销或可回滚 | 清理里的面板自身缓存、`/tmp` 临时文件、apt 缓存、悬空镜像；批量重命名（两阶段改名 + 30 天操作日志可撤销）；小工具箱（纯前端计算） |
+| 🟡 需确认 | 不可逆，执行前必须逐项预览并打勾确认 | 清理里的未使用镜像/已停容器/悬空卷/容器日志/日志轮转 |
+| 🔴 高风险 | 影响面板本身或系统 | 一键自动更新（重启面板）、应用部署（新建容器） |
+
+**守门机制**：
+
+- **总开关默认关**：`operations_enabled` 默认 `false`，不开启则所有写操作接口一律 403。首次开启须重输登录密码（只比对密码部分）。
+- **预览不守门**：清理预览、重命名预览、文件扫描是只读接口，总开关关闭时仍可预览；只有执行/部署/更新才守门（Jim 2026-12-01 定：预览保持开放）。
+- **分类开关**：应用部署、清理、重命名、自动更新各有独立开关，只开需要的。
+- **写操作三重校验**：`POST` + `Content-Type: application/json` + `X-CSRF-Token` 头，缺一不可；Origin 须同源。
+- **二次确认**：清理与重命名先出预览，拿到 5 分钟有效、用一次即失效的 plan 令牌，执行时核对预览内容哈希；确认级清理项还要在页面上单独打勾确认。
+- **沙箱与白名单**：文件扫描与重命名只接受设置里显式添加的根目录，拒绝系统目录与符号链接逃逸；清理只删白名单里的 9 类对象，禁 `prune -af --volumes`、禁任意路径、禁删具名卷；应用部署只用固定目录里的 6 个应用（固定镜像 + tag + digest，仓库白名单 docker.io/ghcr.io/lscr.io），只支持首次部署，失败回滚。
+- **更新必验签名**：自动更新的 FPK 须通过 Ed25519 离线签名 + SHA-256 四步校验（签名验 manifest → SHA-256 对 manifest → 包内 manifest 校验 → 包内路径检查），任一步失败不安装；tag 须匹配 `^v\d+\.\d+\.\d+$` 且高于当前版本（防降级）；下载跳转 ≤ 3、最大 200MB。签名私钥绝不进仓库。
+- **审计日志**：所有写操作写 `data/audit.log`（JSON Lines，0600，5MB 轮转），无删除接口；每次执行前写命令参数与结果。
+- **登录节流**：登录失败滑动窗口 5 分钟 5 次，渐进退避 60 秒 → 5 分钟 → 15 分钟 → 1 小时。
+- **操作开启时状态条**：总开关开启后，页面顶部常驻一条状态条，提醒当前处于可写状态。
 
 ## 它是怎么工作的
 
@@ -202,6 +234,8 @@ curl -u admin:你的密码 -X POST http://<NAS-IP>:8066/api/backup/report \
 ├── nasdash.py              # 服务端：采集 + 解析 + HTTP（零依赖）
 ├── backup.py               # 备份健康：任务、心跳、三态、演练
 ├── alerts.py               # 告警通道：通用 Webhook + 邮件
+├── health.py               # 体检/安全基线/可回收/网络诊断：纯函数（命令执行器、TTL 缓存、扣分制评分）
+├── ops.py                  # 受控操作：应用部署/文件扫描/进程/清理/重命名/天气/自动更新（白名单 + 沙箱 + plan 令牌 + 审计日志）
 ├── adapters/               # 平台分层：linux.py / fnos.py / synology.py（实验性）
 ├── i18n/                   # 界面文案：zh.json / en.json
 ├── index.html              # 前端：布局、图表、主题、备份健康（单文件、零构建）
@@ -220,6 +254,9 @@ curl -u admin:你的密码 -X POST http://<NAS-IP>:8066/api/backup/report \
 │   ├── install.md
 │   ├── fnos.md
 │   ├── backup-health.md
+│   ├── apps.md             # 应用中心（固定目录、digest 校验、回滚）
+│   ├── cleanup.md          # 系统清理（白名单三级、plan 令牌）
+│   ├── update.md           # 自动更新（Ed25519 签名、SHA-256 四步校验）
 │   ├── troubleshooting.md
 │   ├── privacy.md
 │   └── 1panel.md           # 1Panel 站点结构（native 站点怎么写才在面板里可见）
@@ -255,7 +292,7 @@ curl -u admin:你的密码 -X POST http://<NAS-IP>:8066/api/backup/report \
 
 ## 文档
 
-- [安装指南](docs/install.md) · [飞牛 FPK](docs/fnos.md) · [备份健康](docs/backup-health.md) · [故障排查](docs/troubleshooting.md) · [隐私](docs/privacy.md) · [更新日志](CHANGELOG.md) · [安全](SECURITY.md)
+- [安装指南](docs/install.md) · [飞牛 FPK](docs/fnos.md) · [备份健康](docs/backup-health.md) · [一键体检与安全基线](docs/health-check.md) · [网络诊断](docs/netdiag.md) · [应用中心](docs/apps.md) · [系统清理](docs/cleanup.md) · [自动更新](docs/update.md) · [故障排查](docs/troubleshooting.md) · [隐私](docs/privacy.md) · [更新日志](CHANGELOG.md) · [安全](SECURITY.md)
 
 ## License
 

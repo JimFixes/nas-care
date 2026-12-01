@@ -34,10 +34,16 @@ The market isn't short on NAS monitors; it's short on the "install and it works"
 | Arrays / Sensors | mdadm array status, motherboard/CPU/disk/NVMe temps | `/proc/mdstat`, `sensors` |
 | Alerts | Swap pressure, volume near-full, disk reallocated sectors, overheating, SMART self-test overdue, etc.; **each explains what happened, impact, and how to investigate** | Built-in rules, sorted & displayed on frontend |
 | Backup Health | Task registry, heartbeat reporting, timeout flagged red; three states: **Reported Success / File Check Passed / Restore Verified**; restore drill due reminders | Backup script reports + target directory freshness check |
+| Health Check | 7 check groups + health score (deduction-based, see [docs/health-check.md](docs/health-check.md)); ring score + "problems only" filter; manual trigger | Existing snapshot + backup state + `df -i` |
+| Security Baseline | SSH effective config (`sshd -T`), accounts / empty passwords / keys, listening ports, firewall, failed-login aggregation, kernel error summary; read-only | `sshd -T`, `/etc/passwd`, `/proc/net/tcp`, logs |
+| Network Diagnostics | Latency / Ping / traceroute / speed test (domestic and international as two separate numbers); POST trigger, allowlisted targets, 30 s cooldown | Standard-library sockets, ping, traceroute, HTTP Range |
+| Reclaimable Space | Reclaimable bytes for Docker, journald, `/tmp`, old logs + suggested commands; **display only, deletes nothing** | `docker system df`, `journalctl`, `find` |
+| Login Throttling | 5 failures in 5 minutes locks the IP; progressive backoff 60 s → 5 min → 15 min, capped at 1 h, with `Retry-After` | Server-side `Throttle` |
 
 Interaction:
 
-- **Free layout**: Drag modules to reorder, cycle widths, hide, one-click restore defaults.
+- **Free layout**: Drag modules to reorder, cycle widths, hide, "+ Add card" dropdown to restore hidden cards, one-click restore defaults; layout stored in `localStorage` (v2 format, corrupt data is backed up and defaults restored).
+- **Fullscreen / Wall**: Fullscreen via browser `requestFullscreen()` (button hidden on iOS where unsupported); Wall mode shows only the health score and alerts; the two toggles are independent.
 - **Four color schemes**: Night (default) / Paper / Mono / Glass, three density levels; **Chinese/English one-click toggle** (top-right language selector).
 - **Refresh interval 1–60 sec**, persisted in `localStorage`; background tabs auto-pause.
 - **Server-side ETag / 304**: No retransmit if data unchanged, saves bandwidth and power on weak networks and low-end devices.
@@ -57,7 +63,7 @@ Open `http://<NAS-IP>:8066`. Port defaults to loopback only (`127.0.0.1:8066`); 
 
 ### Method 2: FeiNiu fnOS App
 
-1. Download `fnos/dist/nas-care-0.1.0.fpk` (see [Releases](https://github.com/JimFixes/nas-care/releases))
+1. Download `fnos/dist/nas-care-0.3.0.fpk` (see [Releases](https://github.com/JimFixes/nas-care/releases))
 2. FeiNiu Desktop → App Center → Settings → Manual Install App → pick `.fpk` file
 3. "NAS Care" appears on desktop, click to use
 
@@ -166,15 +172,24 @@ Data directory via env var `NASCARE_DATA` (legacy name `NASDASH_DATA` still work
 Default is "listen on LAN + enforced password" — **no password, no entry**. Before exposing further:
 
 - **Auth is mandatory.** Without `--auth` / `NASCARE_AUTH`, a random Token is generated on first start, printed once to the log and saved to `data/auth_token` (0600); reused on restart; change it with `--auth user:pass`.
-- **Monitoring only, no control.** No API starts/stops containers, deletes files, or changes config; the only write APIs are backup task registration, heartbeat report, drill check-in, and alert test — all require auth + CSRF Token.
+- **Monitoring only, no control.** No API starts/stops containers, deletes files, or changes config; the only write APIs are backup task registration, heartbeat report, drill check-in, and alert test — all require auth + CSRF Token. **(Since v0.3.0 there are opt-in "controlled operations": see "Security model" below.)**
 - **Host whitelist.** Loopback, `localhost`, private IPs, `.local`, and the machine hostname are allowed; everything else gets 403 (anti DNS-rebinding); the Unix Socket behind the FeiNiu gateway skips the Host check.
 - **Serial numbers hidden by default**, only returned with explicit `--no-redact`.
 - **Don't expose the panel directly to the internet.** It shows container names, volume usage, disk health, and more; use a reverse proxy + HTTPS with another auth layer in front. See [`deploy/nginx.conf.example`](deploy/nginx.conf.example) — two things to note:
   - Only allow `GET`/`POST`, and `POST` only for `/api/backup/*` and `/api/alert/test`;
   - A public entry must strip the `X-Trim-*` headers, or anyone can fake the FeiNiu gateway login.
+- **Weather data source**: the weather module uses Open-Meteo (https://open-meteo.com/) data, CC BY 4.0; it only goes online after the user sets a city, off by default.
 - **Gateway trust (`X-Trim-*`) only accepts requests from 127.0.0.1**, so a reverse proxy in front must clear those three headers.
 
 Full security notes: [`SECURITY.md`](SECURITY.md).
+
+### Security model (v0.3.0 controlled operations)
+
+Since v0.3.0 the panel extends from "monitor only" to "monitor + controlled operations": app deploy, system cleanup, batch rename and one-click update. All four are off by default and gated as follows.
+
+**Risk labels**: 🟢 Safe (low irreversible risk — panel cache, `/tmp` files, apt cache, dangling images, batch rename with two-phase rename + 30-day undo journal, toolbox which computes locally); 🟡 Confirm (irreversible — unused images, stopped containers, dangling volumes, container logs, log rotation; each item must be previewed and explicitly checked); 🔴 High risk (affects the panel or the system — one-click update which restarts the panel, app deploy which creates containers).
+
+**Gates**: master switch defaults to `false` (all write APIs return 403 while off; first enable requires re-entering the login password); previews (cleanup preview, rename preview, file scan) are read-only and stay available while the master switch is off — only execute/deploy/update are gated (decided 2026-12-01: previews stay open); per-category switches; write operations require `POST` + `Content-Type: application/json` + `X-CSRF-Token` and a same-origin Origin; cleanup and rename issue a preview first and a 5-minute single-use plan token bound to the preview content hash; sandboxed roots and whitelists (scan/rename roots must be added explicitly, system directories and symlink escapes rejected; cleanup only deletes 9 whitelisted item types, `prune -af --volumes`, arbitrary paths and named volumes are forbidden; app deploy only serves 6 fixed apps with pinned image + tag + digest from docker.io/ghcr.io/lscr.io, first deploy only, rollback on failure); updates require Ed25519 offline signature + SHA-256 four-step verification and reject downgrades; every write is written to `data/audit.log` (JSON Lines, 0600, 5MB rotation, no delete API); login throttling (5 failures in 5 minutes, backoff 60s → 5m → 15m → 1h); a persistent status bar shows while operations are enabled.
 
 ## How it works
 
@@ -203,6 +218,7 @@ Full security notes: [`SECURITY.md`](SECURITY.md).
 ├── nasdash.py              # Server: collection + parsing + HTTP (zero deps)
 ├── backup.py               # Backup health: tasks, heartbeat, three states, drills
 ├── alerts.py               # Alert channels: generic Webhook + email
+├── health.py               # Checkup / security baseline / reclaimable / netdiag: pure functions (command runner, TTL cache, deduction scoring)
 ├── adapters/               # Platform layer: linux.py / fnos.py / synology.py (experimental)
 ├── i18n/                   # UI strings: zh.json / en.json
 ├── index.html              # Frontend: layout, charts, themes, backup health (single file, no build)
@@ -256,7 +272,7 @@ No user data collected, no telemetry. The only writes are your own `data/` direc
 
 ## Docs
 
-- [Install guide](docs/install.md) · [FeiNiu FPK](docs/fnos.md) · [Backup health](docs/backup-health.md) · [Troubleshooting](docs/troubleshooting.md) · [Privacy](docs/privacy.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+- [Install guide](docs/install.md) · [FeiNiu FPK](docs/fnos.md) · [Backup health](docs/backup-health.md) · [Health check & security](docs/health-check.md) · [Network diagnostics](docs/netdiag.md) · [Troubleshooting](docs/troubleshooting.md) · [Privacy](docs/privacy.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## License
 
