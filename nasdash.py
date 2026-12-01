@@ -29,6 +29,7 @@ import copy
 import hmac
 import ipaddress
 import json
+import math
 import os
 import pwd
 import re
@@ -1777,7 +1778,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 ND_LOCK = threading.Lock()
 ND_JOBS = {}
-ND_LAST_RUN = 0.0
+ND_LAST_RUN = None  # None=从未跑过（不用 0.0：monotonic 从开机计时，新机器上 0.0 会误判为刚跑过）
 ND_COOLDOWN = 30
 ND_JOB_TTL = 600
 ND_SEQ = [0]
@@ -1846,7 +1847,9 @@ def _nd_worker(job_id, kind, target, endpoint, mode):
                 else:
                     # ping 不可用（无 CAP_NET_RAW / 禁 ICMP）时退回 TCP 443：
                     # 常见网关（OPNsense 等）管理口就在 443，仍能测出延迟
-                    lat = health.tcp_latency(target, 443, attempts=5, timeout=3)
+                    # 只做 3 次×2 秒：网关不回包时 5 次×3 秒要 15 秒，加上 ping
+                    # 的 5 秒会超过 20 秒轮询窗口，任务会被判超时
+                    lat = health.tcp_latency(target, 443, attempts=3, timeout=2)
                     if lat["ok"]:
                         result = {"ok": True, "kind": "latency",
                                   "target": target, "via": "tcp/443",
@@ -1936,8 +1939,9 @@ def nd_start_job(body):
             del ND_JOBS[jid]
         if any(j["status"] == "running" for j in ND_JOBS.values()):
             return None, "已有诊断任务在跑", 409
-        if now - ND_LAST_RUN < ND_COOLDOWN:
-            return None, "冷却中，请 %d 秒后再试" % int(ND_COOLDOWN - (now - ND_LAST_RUN)), 429
+        if ND_LAST_RUN is not None and now - ND_LAST_RUN < ND_COOLDOWN:
+            remain = ND_COOLDOWN - (now - ND_LAST_RUN)
+            return None, "冷却中，请 %d 秒后再试" % math.ceil(remain), 429
         ND_SEQ[0] += 1
         job_id = "nd%d" % ND_SEQ[0]
         job = {"id": job_id, "kind": kind, "target": target,
