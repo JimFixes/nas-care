@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: 编译全部 Python 文件
-        run: python3 -m py_compile nasdash.py backup.py alerts.py adapters/*.py
+        run: python3 -m py_compile nasdash.py backup.py alerts.py health.py ops.py adapters/*.py
       - name: i18n 完整性（zh/en 键一致，且页面用到的键都有）
         run: python3 scripts/ci-i18n-check.py
       - name: API 冒烟测试
