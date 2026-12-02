@@ -33,7 +33,7 @@ from pathlib import Path
 import health
 
 SCHEMA_VERSION = 1
-OPS_VERSION = "0.3.0"
+OPS_VERSION = "0.3.1"
 
 # ---------------------------------------------------------------- 设置
 # settings.json（data/ 目录）：schema_version + 总开关 + 每类独立开关 +

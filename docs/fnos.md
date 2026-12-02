@@ -4,7 +4,7 @@ NAS Care 以原生应用（FPK）形式跑在飞牛 fnOS 上，不依赖 Docker�
 
 ## 安装
 
-1. 下载 `fnos/dist/nas-care-0.3.0.fpk`（见 [Releases](https://github.com/JimFixes/nas-care/releases)）
+1. 下载 `fnos/dist/nas-care-0.3.1.fpk`（见 [Releases](https://github.com/JimFixes/nas-care/releases)）
 2. 把 `.fpk` 传到 NAS（任意目录）
 3. 飞牛桌面 → 应用中心 → 右上角「设置」→「手动安装应用」→ 选文件
 4. 安装完成后桌面出现「NAS Care」，点开直接在桌面内打开（同源 iframe）

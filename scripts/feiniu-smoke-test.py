@@ -74,7 +74,7 @@ def poll_job(path, timeout_s, what):
 
 print("== 1. 健康 / 体检 / 安全基线 / 可回收 ==")
 s, j = req("/api/health", headers=auth())
-assert s == 200 and j.get("ok") and j.get("version") == "0.3.0", (s, j)
+assert s == 200 and j.get("ok") and j.get("version") == "0.3.1", (s, j)
 print("health ok, version", j["version"], "ops_enabled", j["ops_enabled"])
 s, j = req("/api/refresh", headers=auth())
 assert s == 200, s
@@ -283,8 +283,8 @@ s, j = poll_job("/api/ro/job/" + j["job_id"], 120, "坏包下载")
 assert j.get("status") == "failed", j
 print("不存在的 9.9.9 被拒绝:", str(j.get("result"))[:200])
 s, j = req("/api/health", headers=auth())
-assert j.get("version") == "0.3.0", j
-print("版本仍是 0.3.0，未被升级")
+assert j.get("version") == "0.3.1", j
+print("版本仍是 0.3.1，未被升级")
 
 print("== 10. 登录节流（最后）==")
 for i in range(5):

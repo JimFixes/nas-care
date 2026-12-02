@@ -162,7 +162,7 @@ try:
     # --- v0.3.0：受控操作 ---
     # /api/health
     s, j = req("/api/health", headers=auth())
-    assert s == 200 and j.get("ok") and j.get("version") == "0.3.0", (s, j)
+    assert s == 200 and j.get("ok") and j.get("version") == "0.3.1", (s, j)
     assert j.get("ops_enabled") is False, j
     # 只读接口
     s, j = req("/api/ro/settings", headers=auth())

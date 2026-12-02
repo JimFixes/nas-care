@@ -1,5 +1,13 @@
 # 更新日志
 
+## v0.3.1 — 2026-12-02
+
+修复版，只改 SMART 误报一处，其余与 v0.3.0 一致。
+
+### 修复
+
+- **硬盘 SMART 误报（飞牛实机发现）**：`parse_smart` 只认 ATA 硬盘的 `SMART overall-health self-assessment test result` 一句；飞牛系统盘 `/dev/sda`、`/dev/sdb` 是 QEMU 虚拟盘（背后是宿主机 NVMe），走 SCSI，smartctl 报的是另一句 `SMART Health Status: OK`，匹配不上当成 UNKNOWN 直接判最高风险（risk 3），面板连报两条「硬盘风险 · /dev/sda、/dev/sdb」。实测真盘无恙：数据盘 `/dev/sdc` 希捷 4TB（`/vol1`）SMART PASSED，重分配/待映射/不可修复扇区全是 0，温度 39℃；宿主机 NVMe SMART 也是 PASSED。修复三点：① 也认 SCSI 的 `SMART Health Status` 一句；② 读不到自检结论（UNKNOWN）时只留一条说明、不计风险，不再当故障报警；③ SCSI 盘的型号改读 `Vendor` + `Product`（之前读不到显示成 `/dev/sda`）。真故障盘（FAILED、待映射/不可修复扇区）仍按原规则报警，已用 5 组用例覆盖（QEMU OK 不报警、ATA PASSED 不报警、ATA FAILED 报警、SMART 无响应、UNKNOWN 只留说明）。
+
 ## v0.3.0 — 2026-12-01
 
 定位变化：**从「只监控、不控制」扩展为「监控 + 受控操作」**。应用部署、系统清理、批量重命名、一键自动更新四个写操作默认全部关闭，按「安全模型」（见 README）守门：总开关默认关、首次开启重输密码、分类独立开关、POST + JSON + X-CSRF-Token、预览 + plan 令牌（5 分钟有效、用一次即失效、内容哈希绑定）、沙箱与白名单、更新必验 Ed25519 签名 + SHA-256、审计日志。

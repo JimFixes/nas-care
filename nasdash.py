@@ -53,7 +53,7 @@ from adapters.linux import (ARP_SCRIPT, CG_SHELL_SCRIPT, INODE_SCRIPT,
                             IO_SCRIPT, PHYS_IF, RECLAIM_SCRIPT,
                             SAMPLE_SCRIPT, SECURITY_SCRIPT, SMART_SCRIPT)
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PRODUCT = "NAS Care"
 
 HERE = Path(__file__).resolve().parent
@@ -492,7 +492,14 @@ def parse_smart(text):
             continue
         d = {"dev": dev, "ok": True}
         m = re.search(r"Device Model:\s+(.+)", body) or re.search(r"Model Number:\s+(.+)", body)
-        d["model"] = m.group(1).strip() if m else dev
+        if m:
+            d["model"] = m.group(1).strip()
+        else:
+            # SCSI/SAS 盘（含 QEMU 虚拟盘）没有 Device Model，用 Vendor + Product
+            mv = re.search(r"Vendor:\s+(.+)", body)
+            mp = re.search(r"Product:\s+(.+)", body)
+            d["model"] = ((mv.group(1).strip() if mv else "") + " " +
+                          (mp.group(1).strip() if mp else "")).strip() or dev
         m = re.search(r"Model Family:\s+(.+)", body)
         d["family"] = m.group(1).strip() if m else ""
         m = re.search(r"Serial Number:\s+(.+)", body)
@@ -509,6 +516,9 @@ def parse_smart(text):
         m = re.search(r"Rotation Rate:\s+(\d+\s*rpm)", body)
         d["rpm"] = m.group(1) if m else ""
         m = re.search(r"SMART overall-health self-assessment test result:\s+(\w+)", body)
+        if not m:
+            # SCSI/SAS 盘（含 QEMU 虚拟盘）自检结论是另一句：SMART Health Status: OK
+            m = re.search(r"SMART Health Status:\s+(\w+)", body)
         d["health"] = m.group(1) if m else "UNKNOWN"
         nvme = "SMART/Health Information" in body
         d["nvme"] = nvme
@@ -546,7 +556,11 @@ def parse_smart(text):
             d["load_cycles"] = _att(attrs, 193)
         # 风险评级
         risk, notes = 0, []
-        if d.get("health") not in ("PASSED", "OK", None):
+        if d.get("health") == "UNKNOWN":
+            # 读不到自检结论（虚拟盘、USB 盒子不透传 SMART 等）：不算故障，
+            # 只留一条说明，避免误报；真故障（FAILED 等）仍走下面的判定。
+            notes.append("SMART 自检结论读不到（虚拟盘或接口不支持），不计风险")
+        elif d.get("health") not in ("PASSED", "OK", None):
             risk = 3
             notes.append("SMART 自检未通过")
         if d.get("crit_warn"):
